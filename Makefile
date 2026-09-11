@@ -384,9 +384,10 @@ check: default check-gomin check-unit test-binaries
 	cd test && ./main.sh
 
 .PHONY: check-unit
+# The unit tests of the failure_domain_placement feature preview skip while the preview is off.
 check-unit:
 	$(shell [ -n "$(GOCOVERDIR)" ] && mkdir -p "$(GOCOVERDIR)" && chmod 0777 "$(GOCOVERDIR)")
-	CGO_LDFLAGS_ALLOW="$(CGO_LDFLAGS_ALLOW)" go test -mod=readonly -failfast -tags "$(TAG_SQLITE3)" $(DEBUG) ./... $(COVER) $(COVER_TEST)
+	CGO_LDFLAGS_ALLOW="$(CGO_LDFLAGS_ALLOW)" LXD_FEATURES="$${LXD_FEATURES:+$${LXD_FEATURES},}failure_domain_placement" go test -mod=readonly -failfast -tags "$(TAG_SQLITE3)" $(DEBUG) ./... $(COVER) $(COVER_TEST)
 
 .PHONY: dist-dir
 dist-dir:
