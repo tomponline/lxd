@@ -3138,6 +3138,18 @@ test_clustering_failure_domains() {
   # Test the get subcommand
   [ "$(LXD_DIR="${LXD_THREE_DIR}" lxc cluster failure-domain get node2)" = "az2" ]
 
+  # Test the list subcommand: the known set is deduplicated (three domains shared across six
+  # members) and sorted.
+  [ "$(LXD_DIR="${LXD_THREE_DIR}" lxc cluster failure-domain list --format csv)" = "$(printf 'az1\naz2\naz3')" ]
+
+  # Unassigning the last members of a domain does not remove it from the known set (append-only
+  # registry): node1 and node4 are the two members of az1.
+  LXD_DIR="${LXD_THREE_DIR}" lxc cluster failure-domain unset node1
+  LXD_DIR="${LXD_THREE_DIR}" lxc cluster failure-domain unset node4
+  [ "$(LXD_DIR="${LXD_THREE_DIR}" lxc cluster failure-domain list --format csv)" = "$(printf 'az1\naz2\naz3')" ]
+  LXD_DIR="${LXD_THREE_DIR}" lxc cluster failure-domain set node1 az1
+  LXD_DIR="${LXD_THREE_DIR}" lxc cluster failure-domain set node4 az1
+
   # Shutdown a node in az2, its replacement is picked from az2.
   LXD_DIR="${LXD_TWO_DIR}" lxd shutdown
   sleep 3
@@ -5530,6 +5542,26 @@ test_clustering_placement_groups() {
   # Verify original values unchanged after failed sets
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc placement-group get pg-invalid-test policy)" = "spread" ]
   [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc placement-group get pg-invalid-test rigor)" = "strict" ]
+  # A group created without scope has it defaulted to "host" and stored explicitly.
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc placement-group get pg-invalid-test scope)" = "host" ]
+  # Invalid scope values are rejected, leaving the stored value unaffected.
+  for scope in invalid member; do
+    if LXD_DIR="${LXD_ONE_DIR}" lxc placement-group set pg-invalid-test scope "${scope}"; then
+      echo "ERROR: scope ${scope} was accepted"
+      exit 1
+    fi
+  done
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc placement-group get pg-invalid-test scope)" = "host" ]
+  # An invalid value is a client error, not a server error.
+  curl --silent --unix-socket "${LXD_ONE_DIR}/unix.socket" -H 'Content-Type: application/json' -X PATCH "lxd/1.0/placement-groups/pg-invalid-test" -d '{"config":{"scope":"invalid"}}' | jq --exit-status '.error_code == 400'
+  # Failure-domain selection and host-footprint bounds are cluster- and project-level settings,
+  # not placement group keys.
+  for key in failure_domains=rack-a max_hosts=5; do
+    if LXD_DIR="${LXD_ONE_DIR}" lxc placement-group set pg-invalid-test "${key%%=*}" "${key#*=}"; then
+      echo "ERROR: placement group key ${key%%=*} was accepted"
+      exit 1
+    fi
+  done
   # Clean up
   LXD_DIR="${LXD_ONE_DIR}" lxc placement-group delete pg-invalid-test
 
@@ -5538,6 +5570,104 @@ test_clustering_placement_groups() {
   LXD_DIR="${LXD_ONE_DIR}" lxc placement-group rename pg-old pg-new
   LXD_DIR="${LXD_ONE_DIR}" lxc placement-group list | grep pg-new
   ! LXD_DIR="${LXD_ONE_DIR}" lxc placement-group list | grep pg-old || false
+
+  sub_test "scope=failure-domain scheduling"
+  # No member has a failure domain yet: the list is an empty array, not null.
+  [ "$(LXD_DIR="${LXD_ONE_DIR}" lxc query /1.0/cluster/failure-domains)" = "[]" ]
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain set node1 rack-a
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain set node2 rack-a
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain set node3 rack-b
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain set node4 rack-b
+  # node5 is left unassigned deliberately, to confirm it's never selected below.
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc placement-group create pg-fd-spread-strict policy=spread rigor=strict scope=failure-domain
+
+  echo "First instance lands in either domain, never on the unassigned node5"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --empty fd-c1 -c placement.group=pg-fd-spread-strict
+  fd_c1_node=$(LXD_DIR="${LXD_ONE_DIR}" lxc list fd-c1 -f csv -c L)
+  [ "${fd_c1_node}" = "node1" ] || [ "${fd_c1_node}" = "node2" ] || [ "${fd_c1_node}" = "node3" ] || [ "${fd_c1_node}" = "node4" ]
+
+  echo "The failure-domain column reports the domain of the instance's location"
+  fd_c1_domain=$(LXD_DIR="${LXD_ONE_DIR}" lxc list fd-c1 -f csv -c Z)
+  [ "${fd_c1_domain}" = "$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain get "${fd_c1_node}")" ]
+
+  echo "Second instance lands in the other domain (strict: at most one instance per domain)"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --empty fd-c2 -c placement.group=pg-fd-spread-strict
+  fd_c2_node=$(LXD_DIR="${LXD_ONE_DIR}" lxc list fd-c2 -f csv -c L)
+  if [ "${fd_c1_node}" = "node1" ] || [ "${fd_c1_node}" = "node2" ]; then
+    [ "${fd_c2_node}" = "node3" ] || [ "${fd_c2_node}" = "node4" ]
+  else
+    [ "${fd_c2_node}" = "node1" ] || [ "${fd_c2_node}" = "node2" ]
+  fi
+
+  echo "Third instance fails: every domain already has an instance"
+  if LXD_DIR="${LXD_ONE_DIR}" lxc init --empty fd-c3 -c placement.group=pg-fd-spread-strict; then
+    echo "ERROR: third instance was placed although every domain has an instance"
+    exit 1
+  fi
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete fd-c1 fd-c2
+  LXD_DIR="${LXD_ONE_DIR}" lxc placement-group delete pg-fd-spread-strict
+
+  sub_test "instances.placement.failure_domain.exclude narrows scope=failure-domain scheduling cluster-wide"
+  LXD_DIR="${LXD_ONE_DIR}" lxc placement-group create pg-fd-cluster-override policy=spread rigor=strict scope=failure-domain
+  # The setting is cluster-wide: node1 sets it and node2 places the instance.
+  LXD_DIR="${LXD_ONE_DIR}" lxc config set instances.placement.failure_domain.exclude=rack-a
+  LXD_DIR="${LXD_TWO_DIR}" lxc init --empty fd-c5 -c placement.group=pg-fd-cluster-override
+  fd_c5_node=$(LXD_DIR="${LXD_TWO_DIR}" lxc list fd-c5 -f csv -c L)
+  [ "${fd_c5_node}" = "node3" ] || [ "${fd_c5_node}" = "node4" ]
+  LXD_DIR="${LXD_TWO_DIR}" lxc delete fd-c5
+
+  # With every assigned domain excluded, placement fails until the exclusion is cleared.
+  LXD_DIR="${LXD_ONE_DIR}" lxc config set instances.placement.failure_domain.exclude=rack-a,rack-b
+  if LXD_DIR="${LXD_TWO_DIR}" lxc init --empty fd-c6 -c placement.group=pg-fd-cluster-override; then
+    echo "ERROR: an instance was placed although every assigned failure domain is excluded"
+    exit 1
+  fi
+  LXD_DIR="${LXD_ONE_DIR}" lxc config unset instances.placement.failure_domain.exclude
+  LXD_DIR="${LXD_TWO_DIR}" lxc init --empty fd-c6 -c placement.group=pg-fd-cluster-override
+  LXD_DIR="${LXD_TWO_DIR}" lxc delete fd-c6
+  LXD_DIR="${LXD_ONE_DIR}" lxc placement-group delete pg-fd-cluster-override
+
+  sub_test "limits.placement.hosts.max caps the footprint of a project across placement groups and ungrouped instances"
+  LXD_DIR="${LXD_ONE_DIR}" lxc project create fp-project -c features.images=false -c features.profiles=false
+  LXD_DIR="${LXD_ONE_DIR}" lxc project set fp-project limits.placement.hosts.max=2
+  LXD_DIR="${LXD_ONE_DIR}" lxc placement-group create pg-project-footprint policy=spread rigor=permissive --project fp-project
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --empty fp-p1 -c placement.group=pg-project-footprint --project fp-project
+  echo "An ungrouped instance still counts toward the same project-wide footprint"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --empty fp-p2 --project fp-project
+  fp_project_nodes=$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c nL --project fp-project | grep "^fp-p[12]," | cut -d, -f2 | sort -u | wc -l)
+  [ "${fp_project_nodes}" = "2" ]
+
+  echo "A 3rd instance is forced to reuse one of the 2 hosts already in the project's footprint, even though the placement group's own policy is spread with no group-level max_hosts"
+  LXD_DIR="${LXD_ONE_DIR}" lxc init --empty fp-p3 -c placement.group=pg-project-footprint --project fp-project
+  fp_project_nodes_after=$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c nL --project fp-project | grep "^fp-p[123]," | cut -d, -f2 | sort -u | wc -l)
+  [ "${fp_project_nodes_after}" = "2" ]
+
+  echo "The limit cannot drop below the members the project already uses"
+  if LXD_DIR="${LXD_ONE_DIR}" lxc project set fp-project limits.placement.hosts.max=1; then
+    echo "ERROR: a limit below the current footprint was accepted"
+    exit 1
+  fi
+
+  echo "An explicit target outside the footprint is held to the same cap"
+  fp_used=$(LXD_DIR="${LXD_ONE_DIR}" lxc list -f csv -c L --project fp-project | sort -u)
+  fp_unused=$(printf 'node1\nnode2\nnode3\nnode4\nnode5\n' | grep -vxF -f <(echo "${fp_used}") | head -n1)
+  if LXD_DIR="${LXD_ONE_DIR}" lxc init --empty fp-p4 --target "${fp_unused}" --project fp-project; then
+    echo "ERROR: an explicit target outside the footprint was accepted at the cap"
+    exit 1
+  fi
+
+  LXD_DIR="${LXD_ONE_DIR}" lxc delete fp-p1 fp-p2 fp-p3 --project fp-project
+  LXD_DIR="${LXD_ONE_DIR}" lxc placement-group delete pg-project-footprint --project fp-project
+  LXD_DIR="${LXD_ONE_DIR}" lxc project delete fp-project
+
+  # Clean up failure domains.
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain unset node1
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain unset node2
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain unset node3
+  LXD_DIR="${LXD_ONE_DIR}" lxc cluster failure-domain unset node4
 
   # Clean up
   LXD_DIR="${LXD_ONE_DIR}" lxc placement-group delete pg-new
