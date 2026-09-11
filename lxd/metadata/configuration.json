@@ -4986,6 +4986,13 @@
 						}
 					},
 					{
+						"scope": {
+							"longdesc": "Determines whether `policy`/`rigor` operate on individual cluster members\n(`host`) or on failure domains as a whole (`failure-domain`).\n\nPossible values are `host` and `failure-domain`. Unset defaults to `host`,\nreproducing today's member-level behavior.\n\nIn the `failure-domain` scope, a member with no failure domain is not eligible.\nThis applies to the strict and to the permissive `rigor`. Placement fails when no\ncandidate has a failure domain.\nSee {ref}`clustering-instance-placement` for more information.",
+							"shortdesc": "Unit that the placement policy operates on",
+							"type": "string"
+						}
+					},
+					{
 						"user.*": {
 							"longdesc": "User keys can be used in search.",
 							"shortdesc": "Free form user key/value storage",
