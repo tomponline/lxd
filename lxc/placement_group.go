@@ -88,6 +88,7 @@ func (c *cmdPlacementGroupList) columns() []cli.ShorthandColumn[api.PlacementGro
 		{Shorthand: 'd', Name: "DESCRIPTION", Data: c.descriptionColumnData},
 		{Shorthand: 'p', Name: "POLICY", Data: c.policyColumnData},
 		{Shorthand: 'r', Name: "RIGOR", Data: c.rigorColumnData},
+		{Shorthand: 's', Name: "SCOPE", Data: c.scopeColumnData},
 		{Shorthand: 'u', Name: "USED BY", Data: c.usedByColumnData},
 	}
 }
@@ -200,6 +201,10 @@ func (c *cmdPlacementGroupList) rigorColumnData(placementGroup api.PlacementGrou
 
 func (c *cmdPlacementGroupList) usedByColumnData(placementGroup api.PlacementGroup) string {
 	return strconv.Itoa(len(placementGroup.UsedBy))
+}
+
+func (c *cmdPlacementGroupList) scopeColumnData(placementGroup api.PlacementGroup) string {
+	return placementGroup.Config["scope"]
 }
 
 // Show.
