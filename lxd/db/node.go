@@ -866,6 +866,28 @@ func (c *ClusterTx) GetFailureDomainsNames(ctx context.Context) (map[uint64]stri
 	return domains, nil
 }
 
+// GetKnownFailureDomainNames returns the set of every real failure domain name that a cluster
+// member has or had assigned. The synthetic "default" domain GetFailureDomainsNames reports for
+// unassigned members (ID 0) is not a real domain — no member with a real failure domain assigned
+// can name it, and it is excluded here accordingly.
+func (c *ClusterTx) GetKnownFailureDomainNames(ctx context.Context) (map[string]struct{}, error) {
+	domains, err := c.GetFailureDomainsNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	names := make(map[string]struct{}, len(domains))
+	for id, name := range domains {
+		if id == 0 {
+			continue
+		}
+
+		names[name] = struct{}{}
+	}
+
+	return names, nil
+}
+
 // RemoveNode removes the node with the given ID.
 func (c *ClusterTx) RemoveNode(ctx context.Context, id int64) error {
 	result, err := c.tx.ExecContext(ctx, "DELETE FROM nodes WHERE id=?", id)
