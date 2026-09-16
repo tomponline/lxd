@@ -28,6 +28,9 @@ type column struct {
 	NeedsSnapshots bool
 	NeedsDisk      bool
 	NeedsNetwork   bool
+
+	// NeedsClusterMembers is set for a column that reads the cluster members.
+	NeedsClusterMembers bool
 }
 
 type columnData func(api.InstanceFull) string
@@ -41,6 +44,10 @@ type cmdList struct {
 	flagAllProjects bool
 
 	shorthandFilters map[string]func(*api.Instance, *api.InstanceState, string) bool
+
+	// failureDomainsByLocation maps a cluster member's ServerName to its FailureDomain,
+	// populated once in run() only if the Z column was actually requested.
+	failureDomainsByLocation map[string]string
 }
 
 func (c *cmdList) command() *cobra.Command {
@@ -109,6 +116,7 @@ Pre-defined column shorthand chars:
   t - Type (container or virtual-machine, ephemeral indicated if applicable)
   u - CPU usage (in seconds)
   L - Location of the instance (e.g. its cluster member)
+  Z - Failure domain of the instance's location (clustered only)
   f - Base Image Fingerprint (short)
   F - Base Image Fingerprint (long)
 
@@ -494,6 +502,25 @@ func (c *cmdList) run(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// Only fetch cluster members (an extra API round trip) if a column needs them.
+	for _, col := range columns {
+		if !col.NeedsClusterMembers {
+			continue
+		}
+
+		members, err := d.GetClusterMembers()
+		if err != nil {
+			return err
+		}
+
+		c.failureDomainsByLocation = make(map[string]string, len(members))
+		for _, member := range members {
+			c.failureDomainsByLocation[member.ServerName] = member.FailureDomain
+		}
+
+		break
+	}
+
 	// The ipv4 and ipv6 filters are applied client side against the instance's network state.
 	filtersNeedNetwork := c.filtersNeedNetwork(filters)
 	if filtersNeedNetwork {
@@ -574,27 +601,27 @@ func (c *cmdList) run(cmd *cobra.Command, args []string) error {
 
 func (c *cmdList) parseColumns(clustered bool) ([]column, bool, error) {
 	columnsShorthandMap := map[rune]column{
-		'4': {"IPV4", c.ipv4ColumnData, true, false, false, true},
-		'6': {"IPV6", c.ipv6ColumnData, true, false, false, true},
-		'a': {"ARCHITECTURE", c.architectureColumnData, false, false, false, false},
-		'b': {"STORAGE POOL", c.storagePoolColumnData, false, false, false, false},
-		'c': {"CREATED AT", c.createdColumnData, false, false, false, false},
-		'd': {"DESCRIPTION", c.descriptionColumnData, false, false, false, false},
-		'D': {"DISK USAGE", c.diskUsageColumnData, true, false, true, false},
-		'e': {"PROJECT", c.projectColumnData, false, false, false, false},
-		'f': {"BASE IMAGE", c.baseImageColumnData, false, false, false, false},
-		'F': {"BASE IMAGE", c.baseImageFullColumnData, false, false, false, false},
-		'l': {"LAST USED AT", c.lastUsedColumnData, false, false, false, false},
-		'm': {"MEMORY USAGE", c.memoryUsageColumnData, true, false, false, false},
-		'M': {"MEMORY USAGE%", c.memoryUsagePercentColumnData, true, false, false, false},
-		'n': {"NAME", c.nameColumnData, false, false, false, false},
-		'N': {"PROCESSES", c.numberOfProcessesColumnData, true, false, false, false},
-		'p': {"PID", c.pidColumnData, true, false, false, false},
-		'P': {"PROFILES", c.profilesColumnData, false, false, false, false},
-		'S': {"SNAPSHOTS", c.numberSnapshotsColumnData, false, true, false, false},
-		's': {"STATE", c.statusColumnData, false, false, false, false},
-		't': {"TYPE", c.typeColumnData, false, false, false, false},
-		'u': {"CPU USAGE", c.cpuUsageSecondsColumnData, true, false, false, false},
+		'4': {"IPV4", c.ipv4ColumnData, true, false, false, true, false},
+		'6': {"IPV6", c.ipv6ColumnData, true, false, false, true, false},
+		'a': {"ARCHITECTURE", c.architectureColumnData, false, false, false, false, false},
+		'b': {"STORAGE POOL", c.storagePoolColumnData, false, false, false, false, false},
+		'c': {"CREATED AT", c.createdColumnData, false, false, false, false, false},
+		'd': {"DESCRIPTION", c.descriptionColumnData, false, false, false, false, false},
+		'D': {"DISK USAGE", c.diskUsageColumnData, true, false, true, false, false},
+		'e': {"PROJECT", c.projectColumnData, false, false, false, false, false},
+		'f': {"BASE IMAGE", c.baseImageColumnData, false, false, false, false, false},
+		'F': {"BASE IMAGE", c.baseImageFullColumnData, false, false, false, false, false},
+		'l': {"LAST USED AT", c.lastUsedColumnData, false, false, false, false, false},
+		'm': {"MEMORY USAGE", c.memoryUsageColumnData, true, false, false, false, false},
+		'M': {"MEMORY USAGE%", c.memoryUsagePercentColumnData, true, false, false, false, false},
+		'n': {"NAME", c.nameColumnData, false, false, false, false, false},
+		'N': {"PROCESSES", c.numberOfProcessesColumnData, true, false, false, false, false},
+		'p': {"PID", c.pidColumnData, true, false, false, false, false},
+		'P': {"PROFILES", c.profilesColumnData, false, false, false, false, false},
+		'S': {"SNAPSHOTS", c.numberSnapshotsColumnData, false, true, false, false, false},
+		's': {"STATE", c.statusColumnData, false, false, false, false, false},
+		't': {"TYPE", c.typeColumnData, false, false, false, false, false},
+		'u': {"CPU USAGE", c.cpuUsageSecondsColumnData, true, false, false, false, false},
 	}
 
 	// Add project column if --all-projects flag specified and
@@ -620,13 +647,11 @@ func (c *cmdList) parseColumns(clustered bool) ([]column, bool, error) {
 
 	if clustered {
 		columnsShorthandMap['L'] = column{
-			"LOCATION", c.locationColumnData, false, false, false, false}
-	} else {
-		if c.flagColumns != defaultColumns && c.flagColumns != defaultColumnsAllProjects {
-			if strings.ContainsAny(c.flagColumns, "L") {
-				return nil, false, errors.New("Cannot specify column L when not clustered")
-			}
-		}
+			"LOCATION", c.locationColumnData, false, false, false, false, false}
+		columnsShorthandMap['Z'] = column{
+			"FAILURE DOMAIN", c.failureDomainColumnData, false, false, false, false, true}
+	} else if c.flagColumns == defaultColumns || c.flagColumns == defaultColumnsAllProjects {
+		// The default columns include the location, which a standalone server does not have.
 		c.flagColumns = strings.ReplaceAll(c.flagColumns, "L", "")
 	}
 
@@ -643,6 +668,10 @@ func (c *cmdList) parseColumns(clustered bool) ([]column, bool, error) {
 		// period as a series of shorthand runes.
 		if !strings.Contains(columnEntry, ".") {
 			for _, columnRune := range columnEntry {
+				if !clustered && strings.ContainsRune("LZ", columnRune) {
+					return nil, false, fmt.Errorf("Cannot specify column %c when not clustered", columnRune)
+				}
+
 				column, ok := columnsShorthandMap[columnRune]
 				if !ok {
 					return nil, false, fmt.Errorf("Unknown column shorthand char '%c' in %q", columnRune, columnEntry)
@@ -933,6 +962,10 @@ func (c *cmdList) numberOfProcessesColumnData(cInfo api.InstanceFull) string {
 
 func (c *cmdList) locationColumnData(cInfo api.InstanceFull) string {
 	return cInfo.Location
+}
+
+func (c *cmdList) failureDomainColumnData(cInfo api.InstanceFull) string {
+	return c.failureDomainsByLocation[cInfo.Location]
 }
 
 func (c *cmdList) matchByType(cInfo *api.Instance, _ *api.InstanceState, query string) bool {

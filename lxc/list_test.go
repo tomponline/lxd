@@ -253,7 +253,7 @@ func TestIPColumnData(t *testing.T) {
 }
 
 // Used by TestColumns and TestInvalidColumns.
-const shorthand = "46abcdDefFlmMnNpPsStuL"
+const shorthand = "46abcdDefFlmMnNpPsStuLZ"
 const alphanum = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 func TestColumns(t *testing.T) {
@@ -383,7 +383,7 @@ func TestColumns(t *testing.T) {
 
 			list := cmdList{flagColumns: raw}
 
-			clustered := strings.Contains(raw, "L")
+			clustered := strings.Contains(raw, "L") || strings.Contains(raw, "Z")
 			columns, _, err := list.parseColumns(clustered)
 			if err != nil {
 				t.Errorf("Failed parsing columns string.  Input: %s, Error: %s", raw, err)
@@ -431,4 +431,49 @@ func TestInvalidColumns(t *testing.T) {
 	run("config:")
 	run("config:image")
 	run("devices:eth0")
+}
+
+// TestFailureDomainColumn covers the Z column: rejected as a shorthand when not clustered, allowed
+// inside a custom column, and rendering the domain of the location, "default" for an unassigned
+// member and empty for an unknown location.
+func TestFailureDomainColumn(t *testing.T) {
+	list := cmdList{flagColumns: "Z"}
+	_, _, err := list.parseColumns(false)
+	if err == nil {
+		t.Error("Expected error requesting column Z when not clustered, received nil")
+	}
+
+	list = cmdList{flagColumns: "user.zone:ZONE"}
+	_, _, err = list.parseColumns(false)
+	if err != nil {
+		t.Errorf("Unexpected error for a custom column that contains the letter Z when not clustered: %s", err)
+	}
+
+	list = cmdList{flagColumns: "nZ"}
+	columns, _, err := list.parseColumns(true)
+	if err != nil {
+		t.Fatalf("Unexpected error parsing column Z when clustered: %s", err)
+	}
+
+	if len(columns) != 2 {
+		t.Fatalf("Expected 2 columns, got %d", len(columns))
+	}
+
+	// An unassigned member reports the "default" domain, as GET /1.0/cluster/members does.
+	list.failureDomainsByLocation = map[string]string{"node1": "rack-a", "node2": "default"}
+
+	assigned := api.InstanceFull{Instance: api.Instance{Location: "node1"}}
+	if list.failureDomainColumnData(assigned) != "rack-a" {
+		t.Errorf("Expected \"rack-a\" for an assigned location, got %q", list.failureDomainColumnData(assigned))
+	}
+
+	unassigned := api.InstanceFull{Instance: api.Instance{Location: "node2"}}
+	if list.failureDomainColumnData(unassigned) != "default" {
+		t.Errorf("Expected \"default\" for a location with no assigned failure domain, got %q", list.failureDomainColumnData(unassigned))
+	}
+
+	unknown := api.InstanceFull{Instance: api.Instance{Location: "node3"}}
+	if list.failureDomainColumnData(unknown) != "" {
+		t.Errorf("Expected empty string for an unknown location, got %q", list.failureDomainColumnData(unknown))
+	}
 }
