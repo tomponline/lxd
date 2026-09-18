@@ -83,6 +83,73 @@ var clusterMemberStateCmd = APIEndpoint{
 	Post: APIEndpointAction{Handler: clusterMemberStatePost, AccessHandler: allowPermission(entity.TypeServer, auth.EntitlementCanEdit)},
 }
 
+var clusterFailureDomainsCmd = APIEndpoint{
+	Path:        "cluster/failure-domains",
+	MetricsType: entity.TypeClusterMember,
+
+	Get: APIEndpointAction{Handler: clusterFailureDomainsGet, AccessHandler: allowAuthenticated},
+}
+
+// swagger:operation GET /1.0/cluster/failure-domains cluster cluster_failure_domains_get
+//
+//	Get the cluster's known failure domains
+//
+//	Returns the sorted list of failure domain names that a cluster member has or had assigned. The
+//	list is not pruned when a member is unassigned or removed, so that an exclude list can keep a
+//	name. Physical failure-domain topology is not treated as sensitive: this is readable the same way
+//	a cluster member's own failure domain already is as part of GET /1.0/cluster/members/{name}.
+//
+//	---
+//	produces:
+//	  - application/json
+//	responses:
+//	  "200":
+//	    description: API endpoints
+//	    schema:
+//	      type: object
+//	      description: Sync response
+//	      properties:
+//	        type:
+//	          type: string
+//	          description: Response type
+//	          example: sync
+//	        status:
+//	          type: string
+//	          description: Status description
+//	          example: Success
+//	        status_code:
+//	          type: integer
+//	          description: Status code
+//	          example: 200
+//	        metadata:
+//	          type: array
+//	          description: List of known failure domain names
+//	          items:
+//	            type: string
+//	          example: ["rack1", "rack2"]
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "500":
+//	    $ref: "#/responses/InternalServerError"
+func clusterFailureDomainsGet(d *Daemon, r *http.Request) response.Response {
+	s := d.State()
+
+	var known map[string]struct{}
+	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		known, err = tx.GetKnownFailureDomainNames(ctx)
+		return err
+	})
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	names := slices.AppendSeq(make([]string, 0, len(known)), maps.Keys(known))
+	slices.Sort(names)
+
+	return response.SyncResponse(true, names)
+}
+
 // swagger:operation GET /1.0/cluster/members cluster cluster_members_get
 //
 //  Get the cluster members

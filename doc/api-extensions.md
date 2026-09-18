@@ -3956,3 +3956,17 @@ Together, they target the whole listen address at an instance NIC using DNAT and
 Creating an instance-targeted forward, changing its target instance or NIC, removing the instance target, and deleting the forward require `can_edit` on the network.
 
 Deleting a targeted instance, or completing a copy-based move that deletes the source instance, removes the target association and its OVN NAT rule. The network forward and its listen address remain configured without a target.
+
+(extension-cluster-failure-domains)=
+## `cluster_failure_domains`
+
+Feature gate: `failure_domain_placement` (see {ref}`howto-snap-configure-feature-previews`)
+
+Adds failure-domain-aware instance placement:
+
+* A `scope` placement group configuration key, `host` (the default) or `failure-domain`, selecting whether the group's `policy` and `rigor` operate on individual cluster members or on failure domains as a whole.
+* An `instances.placement.failure_domain.exclude` server configuration key, a comma-separated list of failure domains that placement groups never place into.
+* A `limits.placement.hosts.max` project configuration key, bounding how many distinct cluster members the project's instances may collectively occupy.
+* A `Z` (failure domain) column for `lxc list`.
+
+Adds `GET /1.0/cluster/failure-domains`, returning the sorted list of failure domain names that a cluster member has or had assigned. This is a read-only view of the same registry `lxc cluster failure-domain set` already writes to — it grows as new domain names are assigned to members, and is never pruned when a member is later unassigned or removed. The `default` pseudo-domain (used by members with no failure domain assigned) is not included, because no member can be assigned to it.

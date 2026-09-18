@@ -11616,6 +11616,50 @@ paths:
             summary: List constituent records
             tags:
                 - cluster-constituents
+    /1.0/cluster/failure-domains:
+        get:
+            description: |-
+                Returns the sorted list of failure domain names that a cluster member has or had assigned. The
+                list is not pruned when a member is unassigned or removed, so that an exclude list can keep a
+                name. Physical failure-domain topology is not treated as sensitive: this is readable the same way
+                a cluster member's own failure domain already is as part of GET /1.0/cluster/members/{name}.
+            operationId: cluster_failure_domains_get
+            produces:
+                - application/json
+            responses:
+                "200":
+                    description: API endpoints
+                    schema:
+                        description: Sync response
+                        properties:
+                            metadata:
+                                description: List of known failure domain names
+                                example:
+                                    - rack1
+                                    - rack2
+                                items:
+                                    type: string
+                                type: array
+                            status:
+                                description: Status description
+                                example: Success
+                                type: string
+                            status_code:
+                                description: Status code
+                                example: 200
+                                type: integer
+                            type:
+                                description: Response type
+                                example: sync
+                                type: string
+                        type: object
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: Get the cluster's known failure domains
+            tags:
+                - cluster
     /1.0/cluster/groups:
         get:
             description: Returns a list of cluster groups (URLs).

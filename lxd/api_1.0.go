@@ -184,10 +184,19 @@ var changedBlockTrackingCmds = []APIEndpoint{
 	storagePoolVolumeTypeNBDCmd,
 }
 
-// init adds the changed block tracking API endpoints to api10 when the preview is enabled.
+// failureDomainPlacementCmds are the API endpoints gated behind the failure_domain_placement feature preview.
+var failureDomainPlacementCmds = []APIEndpoint{
+	clusterFailureDomainsCmd,
+}
+
+// init adds the API endpoints of the enabled feature previews to api10.
 func init() {
 	if features.IsEnabled(features.ChangedBlockTracking) {
 		api10 = append(api10, changedBlockTrackingCmds...)
+	}
+
+	if features.IsEnabled(features.FailureDomainPlacement) {
+		api10 = append(api10, failureDomainPlacementCmds...)
 	}
 }
 
@@ -284,15 +293,18 @@ func api10Get(d *Daemon, r *http.Request) response.Response {
 		authMethods = append(authMethods, api.AuthenticationMethodOIDC)
 	}
 
-	// The storage_volume_block_tracking extension stays in the compiled-in list so the
-	// cluster-wide API extension count is stable, but it is not advertised while the
-	// changed_block_tracking preview is disabled and its endpoints are unregistered.
-	apiExtensions := version.APIExtensions
-	if !features.IsEnabled(features.ChangedBlockTracking) {
-		apiExtensions = slices.DeleteFunc(slices.Clone(version.APIExtensions), func(ext string) bool {
-			return ext == "storage_volume_block_tracking"
-		})
+	// Extensions gated behind a feature preview stay in the compiled-in list so the cluster-wide
+	// API extension count is stable, but are not advertised while their preview is disabled and
+	// their endpoints are unregistered.
+	hiddenExtensions := map[string]features.Feature{
+		"storage_volume_block_tracking": features.ChangedBlockTracking,
+		"cluster_failure_domains":       features.FailureDomainPlacement,
 	}
+
+	apiExtensions := slices.DeleteFunc(slices.Clone(version.APIExtensions), func(ext string) bool {
+		feature, gated := hiddenExtensions[ext]
+		return gated && !features.IsEnabled(feature)
+	})
 
 	srv := api.ServerUntrusted{
 		APIExtensions:     apiExtensions,
