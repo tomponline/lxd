@@ -127,6 +127,24 @@ func (r *ProtocolLXD) GetClusterMembersFull() ([]api.ClusterMemberFull, error) {
 	return members, nil
 }
 
+// GetClusterFailureDomains returns the sorted list of failure domain names that a cluster member has
+// or had assigned.
+func (r *ProtocolLXD) GetClusterFailureDomains() ([]string, error) {
+	err := r.CheckExtension("cluster_failure_domains")
+	if err != nil {
+		return nil, err
+	}
+
+	var names []string
+	u := api.NewURL().Path("cluster", "failure-domains")
+	_, err = r.queryStruct(http.MethodGet, u.String(), nil, "", &names)
+	if err != nil {
+		return nil, err
+	}
+
+	return names, nil
+}
+
 // GetClusterMember returns information about the given member.
 func (r *ProtocolLXD) GetClusterMember(name string) (*api.ClusterMember, string, error) {
 	err := r.CheckExtension("clustering")
