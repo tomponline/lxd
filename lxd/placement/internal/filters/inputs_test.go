@@ -120,3 +120,22 @@ func TestFilterBySpreadWithinDomainRequiresInputs(t *testing.T) {
 		},
 	})
 }
+
+func TestFilterByProjectFootprintRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.FilterByProjectFootprint, []missingInputTest{
+		{
+			name: "no project name",
+			args: models.PlacementArgs{
+				ProjectMaxHosts: 1,
+			},
+			wantErr: "Missing project name",
+		},
+		{
+			name: "no project member limit",
+			args: models.PlacementArgs{
+				ProjectName: "default",
+			},
+			wantErr: "Invalid project member limit 0",
+		},
+	})
+}

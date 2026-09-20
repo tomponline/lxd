@@ -4595,6 +4595,17 @@ This number of IPs can be consumed by networks, forwards and load balancers in t
 
 ```
 
+```{config:option} limits.placement.hosts.max project-limits
+:shortdesc: "Maximum distinct hosts any instance in the project may collectively occupy"
+:type: "integer"
+Maximum number of distinct cluster members any instance in the project may
+collectively occupy — the union of hosts that hold an instance of the project,
+stopped or running, whether or not it belongs to a placement group. Evacuated
+members do not count. There is no placement-group-level host-footprint bound;
+enforcement of this key is always strict, regardless of an individual placement
+group's `rigor`. Unset means no project-wide cap.
+```
+
 ```{config:option} limits.processes project-limits
 :shortdesc: "Maximum number of processes within the project"
 :type: "integer"

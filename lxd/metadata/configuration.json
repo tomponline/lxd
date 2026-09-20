@@ -5127,6 +5127,13 @@
 						}
 					},
 					{
+						"limits.placement.hosts.max": {
+							"longdesc": "Maximum number of distinct cluster members any instance in the project may\ncollectively occupy — the union of hosts that hold an instance of the project,\nstopped or running, whether or not it belongs to a placement group. Evacuated\nmembers do not count. There is no placement-group-level host-footprint bound;\nenforcement of this key is always strict, regardless of an individual placement\ngroup's `rigor`. Unset means no project-wide cap.",
+							"shortdesc": "Maximum distinct hosts any instance in the project may collectively occupy",
+							"type": "integer"
+						}
+					},
+					{
 						"limits.processes": {
 							"longdesc": "This value is the maximum value for the sum of the individual {config:option}`instance-resource-limits:limits.processes` configurations set on the instances of the project.",
 							"shortdesc": "Maximum number of processes within the project",

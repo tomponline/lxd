@@ -25,4 +25,9 @@ type PlacementArgs struct {
 	// placement-group stages that follow it in the chain.
 	MemberToInst  map[int64][]int64
 	MemberDomains MemberFailureDomains
+
+	// ProjectName and ProjectMaxHosts are the instance's project and its limits.placement.hosts.max
+	// bound, 0 meaning unset.
+	ProjectName     string
+	ProjectMaxHosts int
 }

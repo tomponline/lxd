@@ -256,3 +256,33 @@ AND COALESCE(
 
 	return result, nil
 }
+
+// memberStateEvacuated is the nodes.state value of an evacuated member, db.ClusterMemberStateEvacuated.
+const memberStateEvacuated = 2
+
+// GetProjectMemberIDs returns the IDs of the cluster members that host an instance of the project.
+// Evacuated members are left out, because they cannot run an instance until they are restored.
+func GetProjectMemberIDs(ctx context.Context, tx *sql.Tx, projectName string) (map[int64]struct{}, error) {
+	q := `SELECT DISTINCT instances.node_id
+FROM instances
+JOIN projects ON instances.project_id = projects.id
+JOIN nodes ON instances.node_id = nodes.id
+WHERE projects.name = ? AND nodes.state != ?`
+
+	members := make(map[int64]struct{})
+	err := query.Scan(ctx, tx, q, func(scan func(dest ...any) error) error {
+		var nodeID int64
+		err := scan(&nodeID)
+		if err != nil {
+			return err
+		}
+
+		members[nodeID] = struct{}{}
+		return nil
+	}, projectName, memberStateEvacuated)
+	if err != nil {
+		return nil, err
+	}
+
+	return members, nil
+}

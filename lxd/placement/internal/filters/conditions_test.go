@@ -123,3 +123,20 @@ func TestHasFailureDomainScope(t *testing.T) {
 		},
 	})
 }
+
+func TestHasProjectMemberLimit(t *testing.T) {
+	runConditionTests(t, filters.HasProjectMemberLimit, []conditionTest{
+		{
+			name: "no limit",
+			args: models.PlacementArgs{},
+			want: false,
+		},
+		{
+			name: "limit",
+			args: models.PlacementArgs{
+				ProjectMaxHosts: 1,
+			},
+			want: true,
+		},
+	})
+}

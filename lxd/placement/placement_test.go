@@ -2,6 +2,7 @@ package placement
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/features"
 )
 
 // TestPlaceInstanceSkipsStagesWithNoInputs confirms a single live candidate is picked unchanged
@@ -209,6 +211,240 @@ func TestPlaceInstancePassesThroughNonPlacementFailures(t *testing.T) {
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrNoEligibleCandidate)
 		require.ErrorIs(t, err, context.Canceled)
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// TestPlaceInstanceEvacuationSkipsEvacuatedMember confirms the evacuated member leaves the footprint
+// of its project: at a limits.placement.hosts.max of 2 with instances on two hosts, an unused third
+// host is rejected while the source still counts, and accepted once the source is evacuated.
+func TestPlaceInstanceEvacuationSkipsEvacuatedMember(t *testing.T) {
+	if !features.IsEnabled(features.FailureDomainPlacement) {
+		t.Skip("requires LXD_FEATURES=failure_domain_placement")
+	}
+
+	testCluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	var source, other, third db.NodeInfo
+	err := testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		source, err = tx.GetNodeByID(ctx, tx.GetNodeID())
+		require.NoError(t, err)
+
+		id, err := tx.CreateNode("member02", "192.0.2.2")
+		require.NoError(t, err)
+		other = db.NodeInfo{
+			ID:   id,
+			Name: "member02",
+		}
+
+		id, err = tx.CreateNode("member03", "192.0.2.3")
+		require.NoError(t, err)
+		third = db.NodeInfo{
+			ID:   id,
+			Name: "member03",
+		}
+
+		for name, node := range map[string]string{"c1": source.Name, "c2": other.Name} {
+			_, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+				Name:    name,
+				Node:    node,
+				Project: "default",
+				Type:    instancetype.Container,
+			})
+			require.NoError(t, err)
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		project := api.Project{
+			Name:   "default",
+			Config: map[string]string{"limits.placement.hosts.max": "2"},
+		}
+
+		// While the source counts, the footprint {source, other} is at the cap, so the unused third host
+		// is rejected.
+		_, err := PlaceInstance(ctx, tx, Request{
+			Candidates: []db.NodeInfo{third},
+			Project:    project,
+			Evacuation: true,
+		})
+		require.ErrorIs(t, err, ErrNoEligibleCandidate)
+
+		// Once the source is evacuated, the footprint shrinks to {other}, so the third host is
+		// within the cap.
+		err = tx.UpdateNodeStatus(source.ID, db.ClusterMemberStateEvacuated)
+		require.NoError(t, err)
+
+		selected, err := PlaceInstance(ctx, tx, Request{
+			Candidates: []db.NodeInfo{third},
+			Project:    project,
+			Evacuation: true,
+		})
+		require.NoError(t, err)
+		require.Equal(t, third.ID, selected.ID)
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// TestPlaceInstancePreferenceFallsBackForLaterRequirement confirms a host demoted by one stage's
+// preference is still available to a later stage's requirement: spreading within a domain prefers
+// the unused host, but the project's footprint cap only admits the used one.
+func TestPlaceInstancePreferenceFallsBackForLaterRequirement(t *testing.T) {
+	if !features.IsEnabled(features.FailureDomainPlacement) {
+		t.Skip("requires LXD_FEATURES=failure_domain_placement")
+	}
+
+	testCluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	var used, unused db.NodeInfo
+	err := testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		for i, name := range []string{"member01", "member02"} {
+			id, err := tx.CreateNode(name, fmt.Sprintf("192.0.2.%d", i+1))
+			require.NoError(t, err)
+			require.NoError(t, tx.UpdateNodeFailureDomain(ctx, id, "fd1"))
+
+			if i == 0 {
+				used = db.NodeInfo{
+					ID:   id,
+					Name: name,
+				}
+			} else {
+				unused = db.NodeInfo{
+					ID:   id,
+					Name: name,
+				}
+			}
+		}
+
+		pgID, err := query.Create(ctx, tx.Tx(), cluster.PlacementGroupsRow{
+			ProjectID: 1,
+			Name:      "pg1",
+		})
+		require.NoError(t, err)
+		require.NoError(t, cluster.PlacementGroupsConfigStore().Set(ctx, tx.Tx(), pgID, map[string]string{
+			"policy": api.PlacementPolicyCompact,
+			"rigor":  api.PlacementRigorStrict,
+			"scope":  api.PlacementScopeFailureDomain,
+		}))
+
+		// The group already has an instance on member01, which is also the only host the project
+		// uses.
+		instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+			Name:    "c1",
+			Node:    used.Name,
+			Project: "default",
+			Type:    instancetype.Container,
+		})
+		require.NoError(t, err)
+		require.NoError(t, cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, map[string]string{"placement.group": "pg1"}))
+
+		// An ungrouped instance of another project on member02 ties the total load of the two
+		// hosts, so only the spread preference separates them.
+		_, err = cluster.CreateProject(ctx, tx.Tx(), cluster.Project{Name: "other"})
+		require.NoError(t, err)
+
+		_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+			Name:    "c2",
+			Node:    unused.Name,
+			Project: "other",
+			Type:    instancetype.Container,
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		pg, err := NewCache().Get(ctx, tx, "pg1", "default")
+		require.NoError(t, err)
+
+		// Without a cap, spreading within fd1 picks the unused host. The loads are tied and
+		// member01 is listed first, so only the preference gives this result.
+		selected, err := PlaceInstance(ctx, tx, Request{
+			Candidates:     []db.NodeInfo{used, unused},
+			PlacementGroup: pg,
+			Project:        api.Project{Name: "default"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, unused.ID, selected.ID)
+
+		// At a cap of 1 the project may only reuse member01, which the spread preference had
+		// demoted but not dropped.
+		capped := api.Project{
+			Name:   "default",
+			Config: map[string]string{"limits.placement.hosts.max": "1"},
+		}
+
+		selected, err = PlaceInstance(ctx, tx, Request{
+			Candidates:     []db.NodeInfo{used, unused},
+			PlacementGroup: pg,
+			Project:        capped,
+		})
+		require.NoError(t, err)
+		require.Equal(t, used.ID, selected.ID)
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+// TestCheckProjectMemberLimit confirms an explicit target is held to limits.placement.hosts.max: at
+// the cap, a target outside the footprint of the project is rejected and a target inside is accepted.
+func TestCheckProjectMemberLimit(t *testing.T) {
+	if !features.IsEnabled(features.FailureDomainPlacement) {
+		t.Skip("requires LXD_FEATURES=failure_domain_placement")
+	}
+
+	testCluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	var used, unused db.NodeInfo
+	err := testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		id, err := tx.CreateNode("member01", "192.0.2.1")
+		require.NoError(t, err)
+		used = db.NodeInfo{
+			ID:   id,
+			Name: "member01",
+		}
+
+		id, err = tx.CreateNode("member02", "192.0.2.2")
+		require.NoError(t, err)
+		unused = db.NodeInfo{
+			ID:   id,
+			Name: "member02",
+		}
+
+		_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+			Name:    "c1",
+			Node:    used.Name,
+			Project: "default",
+			Type:    instancetype.Container,
+		})
+		require.NoError(t, err)
+		return nil
+	})
+	require.NoError(t, err)
+
+	err = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		capped := api.Project{
+			Name:   "default",
+			Config: map[string]string{"limits.placement.hosts.max": "1"},
+		}
+
+		err := CheckProjectMemberLimit(ctx, tx, unused, capped)
+		require.ErrorIs(t, err, ErrNoEligibleCandidate)
+
+		require.NoError(t, CheckProjectMemberLimit(ctx, tx, used, capped))
+
+		// Without a limit, every target is accepted.
+		require.NoError(t, CheckProjectMemberLimit(ctx, tx, unused, api.Project{Name: "default"}))
 		return nil
 	})
 	require.NoError(t, err)

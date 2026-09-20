@@ -2033,20 +2033,18 @@ func evacuateClusterSelectTarget(ctx context.Context, s *state.State, inst insta
 		var apiPlacementGroup *api.PlacementGroup
 		if ok {
 			// Placement group filtering is applied below, as part of the single PlaceInstance call.
-			apiPlacementGroup, err = pgCache.Get(ctx, tx, placementGroupName, inst.Project().Name)
+			apiPlacementGroup, err = pgCache.Get(ctx, tx, placementGroupName, instProject.Name)
 			if err != nil {
 				return err
 			}
 		}
 
-		// Narrow by cluster group or placement group (whichever applies), then by the cluster-wide
-		// failure-domain override (if a placement group is set), then pick the least loaded
-		// cluster member which supports the instance's architecture among whatever remains.
 		targetMemberInfo, err = placement.PlaceInstance(ctx, tx, placement.Request{
 			Candidates:             candidateMembers,
 			PlacementGroup:         apiPlacementGroup,
 			ClusterGroupName:       clusterGroupName,
 			ExcludedFailureDomains: s.GlobalConfig.ExcludedFailureDomains(),
+			Project:                instProject,
 			Evacuation:             true,
 		})
 		if err != nil {

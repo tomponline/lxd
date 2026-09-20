@@ -26,3 +26,9 @@ func HasPlacementGroupAndExcludedFailureDomains(args *models.PlacementArgs) bool
 func HasFailureDomainScope(args *models.PlacementArgs) bool {
 	return HasPlacementGroup(args) && args.PlacementGroup.Config["scope"] == api.PlacementScopeFailureDomain
 }
+
+// HasProjectMemberLimit reports whether the project limits the number of cluster members that its
+// instances use.
+func HasProjectMemberLimit(args *models.PlacementArgs) bool {
+	return args.ProjectMaxHosts != 0
+}
