@@ -67,6 +67,23 @@ func TestLoadPlacementGroupMembersRequiresInputs(t *testing.T) {
 	})
 }
 
+func TestFilterByClusterFailureDomainsRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.FilterByClusterFailureDomains, []missingInputTest{
+		{
+			name:    "no excluded failure domains",
+			args:    models.PlacementArgs{},
+			wantErr: "Missing excluded failure domains",
+		},
+		{
+			name: "failure domains not loaded",
+			args: models.PlacementArgs{
+				ExcludedFailureDomains: []string{"rack1"},
+			},
+			wantErr: "Missing failure domains of cluster members",
+		},
+	})
+}
+
 func TestFilterByPolicyAndRigorRequiresInputs(t *testing.T) {
 	runMissingInputTests(t, filters.FilterByPolicyAndRigor, []missingInputTest{
 		{

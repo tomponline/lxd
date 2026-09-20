@@ -82,7 +82,7 @@ func instancesPostPlace(ctx context.Context, s *state.State, tx *db.ClusterTx, i
 
 	expandedConfig := instancetype.ExpandInstanceConfig(s.GlobalConfig.Dump(), in.req.Config, in.profiles)
 	placementGroupName := expandedConfig["placement.group"]
-	targetMemberInfo, err := instancesPostSelectClusterMember(ctx, tx, placementGroupName, candidateMembers, in.targetProject.Name)
+	targetMemberInfo, err := instancesPostSelectClusterMember(ctx, tx, placementGroupName, candidateMembers, in.targetProject.Name, s.GlobalConfig.ExcludedFailureDomains())
 	if err != nil {
 		return nil, "", err
 	}
@@ -93,7 +93,7 @@ func instancesPostPlace(ctx context.Context, s *state.State, tx *db.ClusterTx, i
 // instancesPostSelectClusterMember determines which cluster member to use for placing an instance during creation or migration.
 // It first checks whether the instance belongs to a placement group and, if so, applies the placement group’s policy and rigor to filter the available members.
 // Among the remaining candidates, the member with the fewest existing instances is selected.
-func instancesPostSelectClusterMember(ctx context.Context, tx *db.ClusterTx, placementGroupName string, candidateMembers []db.NodeInfo, projectName string) (*db.NodeInfo, error) {
+func instancesPostSelectClusterMember(ctx context.Context, tx *db.ClusterTx, placementGroupName string, candidateMembers []db.NodeInfo, projectName string, excludedFailureDomains []string) (*db.NodeInfo, error) {
 	var apiPlacementGroup *api.PlacementGroup
 	if placementGroupName != "" {
 		placementGroup, err := dbCluster.GetPlacementGroup(ctx, tx.Tx(), placementGroupName, projectName)
@@ -112,8 +112,9 @@ func instancesPostSelectClusterMember(ctx context.Context, tx *db.ClusterTx, pla
 	// Cluster-group filtering already happened upstream, via GetCandidateMembers's own
 	// targetClusterGroup parameter, so no cluster group is passed here.
 	selected, err := placement.PlaceInstance(ctx, tx, placement.Request{
-		Candidates:     candidateMembers,
-		PlacementGroup: apiPlacementGroup,
+		Candidates:             candidateMembers,
+		PlacementGroup:         apiPlacementGroup,
+		ExcludedFailureDomains: excludedFailureDomains,
 	})
 	if err != nil {
 		if errors.Is(err, placement.ErrNoEligibleCandidate) {

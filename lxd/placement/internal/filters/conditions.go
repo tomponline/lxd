@@ -14,3 +14,9 @@ func HasPlacementGroup(args *models.PlacementArgs) bool {
 func HasClusterGroupWithoutPlacementGroup(args *models.PlacementArgs) bool {
 	return args.ClusterGroupName != "" && !HasPlacementGroup(args)
 }
+
+// HasPlacementGroupAndExcludedFailureDomains reports whether the cluster-wide failure domain
+// exclude list applies to the instance.
+func HasPlacementGroupAndExcludedFailureDomains(args *models.PlacementArgs) bool {
+	return HasPlacementGroup(args) && len(args.ExcludedFailureDomains) > 0
+}

@@ -22,14 +22,21 @@ import (
 
 // applyPlacementGroupStages runs the placement-group stages and returns the candidates that remain,
 // in their tiers.
-func applyPlacementGroupStages(ctx context.Context, tx *db.ClusterTx, apiPlacementGroup *api.PlacementGroup, candidates []db.NodeInfo) (models.Candidates, error) {
-	args := &models.PlacementArgs{PlacementGroup: apiPlacementGroup}
+func applyPlacementGroupStages(ctx context.Context, tx *db.ClusterTx, apiPlacementGroup *api.PlacementGroup, excludedFailureDomains []string, candidates []db.NodeInfo) (models.Candidates, error) {
+	args := &models.PlacementArgs{
+		PlacementGroup:         apiPlacementGroup,
+		ExcludedFailureDomains: excludedFailureDomains,
+	}
 
 	got := models.NewCandidates(candidates)
 	stages := []engine.Stage{
 		{
 			Condition: filters.HasPlacementGroup,
 			Filter:    filters.LoadPlacementGroupMembers,
+		},
+		{
+			Condition: filters.HasPlacementGroupAndExcludedFailureDomains,
+			Filter:    filters.FilterByClusterFailureDomains,
 		},
 		{
 			Condition: filters.HasPlacementGroup,
@@ -660,7 +667,7 @@ func (s *filteringSuite) TestFilter() {
 				return err
 			}
 
-			got, err := applyPlacementGroupStages(ctx, tx, apiPlacementGroup, tt.args.candidates)
+			got, err := applyPlacementGroupStages(ctx, tx, apiPlacementGroup, nil, tt.args.candidates)
 			if tt.wantErr {
 				_, isNoCandidates := errors.AsType[*filters.NoCandidatesError](err)
 				s.True(isNoCandidates, "Expected a NoCandidatesError, got: %v", err)

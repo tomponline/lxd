@@ -27,6 +27,9 @@ type Request struct {
 	// ClusterGroupName restricts the candidates to a cluster group when no placement group applies.
 	ClusterGroupName string
 
+	// ExcludedFailureDomains is the cluster-wide instances.placement.failure_domain.exclude list.
+	ExcludedFailureDomains []string
+
 	// Evacuation excludes the instances of the local member from the placement group accounting,
 	// because they are about to leave it.
 	Evacuation bool
@@ -38,9 +41,10 @@ type Request struct {
 // including the NotFound error for an empty candidates list.
 func PlaceInstance(ctx context.Context, tx *db.ClusterTx, req Request) (*db.NodeInfo, error) {
 	args := &models.PlacementArgs{
-		PlacementGroup:   req.PlacementGroup,
-		ClusterGroupName: req.ClusterGroupName,
-		Evacuation:       req.Evacuation,
+		PlacementGroup:         req.PlacementGroup,
+		ClusterGroupName:       req.ClusterGroupName,
+		ExcludedFailureDomains: req.ExcludedFailureDomains,
+		Evacuation:             req.Evacuation,
 	}
 
 	stages := []engine.Stage{
@@ -53,6 +57,11 @@ func PlaceInstance(ctx context.Context, tx *db.ClusterTx, req Request) (*db.Node
 			Label:     "placement group members",
 			Condition: filters.HasPlacementGroup,
 			Filter:    filters.LoadPlacementGroupMembers,
+		},
+		{
+			Label:     "excluded failure domains",
+			Condition: filters.HasPlacementGroupAndExcludedFailureDomains,
+			Filter:    filters.FilterByClusterFailureDomains,
 		},
 		{
 			Label:     "placement policy and rigor",

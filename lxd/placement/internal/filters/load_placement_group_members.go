@@ -43,7 +43,7 @@ func LoadPlacementGroupMembers(ctx context.Context, tx *db.ClusterTx, args *mode
 
 	args.MemberToInst = memberToInst
 
-	if scope == api.PlacementScopeFailureDomain {
+	if scope == api.PlacementScopeFailureDomain || len(args.ExcludedFailureDomains) > 0 {
 		args.MemberDomains, err = cluster.GetNodesFailureDomainNames(ctx, tx.Tx())
 		if err != nil {
 			return models.Candidates{}, fmt.Errorf("Failed loading failure domains of cluster members: %w", err)

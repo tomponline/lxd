@@ -68,3 +68,30 @@ func TestHasClusterGroupWithoutPlacementGroup(t *testing.T) {
 		},
 	})
 }
+
+func TestHasPlacementGroupAndExcludedFailureDomains(t *testing.T) {
+	runConditionTests(t, filters.HasPlacementGroupAndExcludedFailureDomains, []conditionTest{
+		{
+			name: "no exclude list",
+			args: models.PlacementArgs{
+				PlacementGroup: &api.PlacementGroup{Name: "pg1"},
+			},
+			want: false,
+		},
+		{
+			name: "no placement group",
+			args: models.PlacementArgs{
+				ExcludedFailureDomains: []string{"rack1"},
+			},
+			want: false,
+		},
+		{
+			name: "placement group and exclude list",
+			args: models.PlacementArgs{
+				PlacementGroup:         &api.PlacementGroup{Name: "pg1"},
+				ExcludedFailureDomains: []string{"rack1"},
+			},
+			want: true,
+		},
+	})
+}

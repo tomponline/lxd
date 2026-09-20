@@ -15,6 +15,9 @@ type PlacementArgs struct {
 	// accounting, since they are about to leave it.
 	Evacuation bool
 
+	// ExcludedFailureDomains is the cluster-wide instances.placement.failure_domain.exclude list.
+	ExcludedFailureDomains []string
+
 	// ClusterGroupName restricts candidates to a cluster group when no placement group applies.
 	ClusterGroupName string
 
