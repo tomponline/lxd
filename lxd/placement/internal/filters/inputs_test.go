@@ -1,0 +1,58 @@
+package filters_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/lxd/db"
+	"github.com/canonical/lxd/lxd/placement/internal/engine"
+	"github.com/canonical/lxd/lxd/placement/internal/filters"
+	"github.com/canonical/lxd/lxd/placement/internal/models"
+	"github.com/canonical/lxd/shared/api"
+)
+
+type missingInputTest struct {
+	name    string
+	args    models.PlacementArgs
+	wantErr string
+}
+
+// runMissingInputTests runs filter without a database transaction, because a filter must check its
+// inputs before it uses one.
+func runMissingInputTests(t *testing.T, filter engine.FilterStage, tests []missingInputTest) {
+	t.Helper()
+
+	candidates := models.NewCandidates([]db.NodeInfo{{ID: 1}})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := filter(context.Background(), nil, &tt.args, candidates)
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestFilterByPlacementGroupRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.FilterByPlacementGroup, []missingInputTest{
+		{
+			name:    "no placement group",
+			args:    models.PlacementArgs{},
+			wantErr: "Missing placement group",
+		},
+		{
+			name: "no placement group name",
+			args: models.PlacementArgs{
+				PlacementGroup: &api.PlacementGroup{},
+			},
+			wantErr: "Missing placement group name",
+		},
+		{
+			name: "no placement group project",
+			args: models.PlacementArgs{
+				PlacementGroup: &api.PlacementGroup{Name: "pg1"},
+			},
+			wantErr: "Missing placement group project",
+		},
+	})
+}

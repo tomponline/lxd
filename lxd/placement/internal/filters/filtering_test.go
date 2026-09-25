@@ -1,7 +1,8 @@
-package filters
+package filters_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -13,8 +14,18 @@ import (
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/placement"
+	"github.com/canonical/lxd/lxd/placement/internal/filters"
+	"github.com/canonical/lxd/lxd/placement/internal/models"
 	"github.com/canonical/lxd/shared/api"
 )
+
+// applyPlacementGroupStage runs FilterByPlacementGroup and returns the candidates that remain, in their
+// tiers.
+func applyPlacementGroupStage(ctx context.Context, tx *db.ClusterTx, apiPlacementGroup *api.PlacementGroup, candidates []db.NodeInfo) (models.Candidates, error) {
+	args := &models.PlacementArgs{PlacementGroup: apiPlacementGroup}
+
+	return filters.FilterByPlacementGroup(ctx, tx, args, models.NewCandidates(candidates))
+}
 
 type filteringSuite struct {
 	suite.Suite
@@ -82,11 +93,13 @@ func (s *filteringSuite) TestFilter() {
 		caseTearDown func()
 		want         []db.NodeInfo
 		wantErr      bool
+		strict       bool
 	}{
 		// Policy: spread
 		// Rigor: strict
 		{
-			name: "spread/strict: initial placement (no instances yet)",
+			name:   "spread/strict: initial placement (no instances yet)",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Create placement group with spread/strict policy.
@@ -121,7 +134,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "spread/strict: second instance (one member occupied)",
+			name:   "spread/strict: second instance (one member occupied)",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Create instance on member01.
@@ -156,7 +170,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "spread/strict: all members occupied should return error",
+			name:   "spread/strict: all members occupied should return error",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Add instances to all remaining members.
@@ -300,7 +315,8 @@ func (s *filteringSuite) TestFilter() {
 		// Policy: compact
 		// Rigor: strict
 		{
-			name: "compact/strict: initial placement",
+			name:   "compact/strict: initial placement",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					pgID, err := query.Create(ctx, tx.Tx(), cluster.PlacementGroupsRow{
@@ -334,7 +350,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "compact/strict: second instance must use same member",
+			name:   "compact/strict: second instance must use same member",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Place first instance on member03.
@@ -369,7 +386,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "compact/strict: target member unavailable should return error",
+			name:   "compact/strict: target member unavailable should return error",
+			strict: true,
 			args: args{
 				candidates: candidatesWithout("member03"), // member03 not in candidates.
 				project:    "default",
@@ -391,7 +409,8 @@ func (s *filteringSuite) TestFilter() {
 			},
 		},
 		{
-			name: "compact/strict: picks member with most instances",
+			name:   "compact/strict: picks member with most instances",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Create 3 instances on member01.
@@ -616,14 +635,21 @@ func (s *filteringSuite) TestFilter() {
 				return err
 			}
 
-			got, err := Filter(ctx, tx, tt.args.candidates, *apiPlacementGroup, false)
+			got, err := applyPlacementGroupStage(ctx, tx, apiPlacementGroup, tt.args.candidates)
 			if tt.wantErr {
-				s.Error(err)
+				_, isNoCandidates := errors.AsType[*filters.NoCandidatesError](err)
+				s.True(isNoCandidates, "Expected a NoCandidatesError, got: %v", err)
 				return nil
 			}
 
 			s.Require().NoError(err)
-			s.ElementsMatch(tt.want, got)
+			if tt.strict {
+				// A requirement removes the non-compliant members from every tier.
+				s.ElementsMatch(tt.want, got.All())
+			} else {
+				s.ElementsMatch(tt.want, got.Preferred())
+			}
+
 			return nil
 		})
 
