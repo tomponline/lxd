@@ -8,3 +8,9 @@ import (
 func HasPlacementGroup(args *models.PlacementArgs) bool {
 	return args.PlacementGroup != nil
 }
+
+// HasClusterGroupWithoutPlacementGroup reports whether a cluster group restricts the instance and no
+// placement group replaces that restriction.
+func HasClusterGroupWithoutPlacementGroup(args *models.PlacementArgs) bool {
+	return args.ClusterGroupName != "" && !HasPlacementGroup(args)
+}

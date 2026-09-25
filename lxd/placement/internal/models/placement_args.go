@@ -10,4 +10,7 @@ type PlacementArgs struct {
 	// PlacementGroup is the group the instance belongs to, or nil.
 	PlacementGroup *api.PlacementGroup
 	Evacuation     bool
+
+	// Consulted by FilterByClusterGroup.
+	ClusterGroupName string
 }

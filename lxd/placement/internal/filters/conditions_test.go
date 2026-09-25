@@ -43,3 +43,28 @@ func TestHasPlacementGroup(t *testing.T) {
 		},
 	})
 }
+
+func TestHasClusterGroupWithoutPlacementGroup(t *testing.T) {
+	runConditionTests(t, filters.HasClusterGroupWithoutPlacementGroup, []conditionTest{
+		{
+			name: "no cluster group",
+			args: models.PlacementArgs{},
+			want: false,
+		},
+		{
+			name: "cluster group",
+			args: models.PlacementArgs{
+				ClusterGroupName: "g1",
+			},
+			want: true,
+		},
+		{
+			name: "cluster group and placement group",
+			args: models.PlacementArgs{
+				ClusterGroupName: "g1",
+				PlacementGroup:   &api.PlacementGroup{Name: "pg1"},
+			},
+			want: false,
+		},
+	})
+}

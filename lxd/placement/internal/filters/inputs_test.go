@@ -56,3 +56,13 @@ func TestFilterByPlacementGroupRequiresInputs(t *testing.T) {
 		},
 	})
 }
+
+func TestFilterByClusterGroupRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.FilterByClusterGroup, []missingInputTest{
+		{
+			name:    "no cluster group name",
+			args:    models.PlacementArgs{},
+			wantErr: "Missing cluster group name",
+		},
+	})
+}
