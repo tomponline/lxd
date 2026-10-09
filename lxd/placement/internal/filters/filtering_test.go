@@ -14,17 +14,42 @@ import (
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/placement"
+	"github.com/canonical/lxd/lxd/placement/internal/engine"
 	"github.com/canonical/lxd/lxd/placement/internal/filters"
 	"github.com/canonical/lxd/lxd/placement/internal/models"
 	"github.com/canonical/lxd/shared/api"
 )
 
-// applyPlacementGroupStage runs FilterByPlacementGroup and returns the candidates that remain, in their
-// tiers.
-func applyPlacementGroupStage(ctx context.Context, tx *db.ClusterTx, apiPlacementGroup *api.PlacementGroup, candidates []db.NodeInfo) (models.Candidates, error) {
+// applyPlacementGroupStages runs the placement-group stages and returns the candidates that remain,
+// in their tiers.
+func applyPlacementGroupStages(ctx context.Context, tx *db.ClusterTx, apiPlacementGroup *api.PlacementGroup, candidates []db.NodeInfo) (models.Candidates, error) {
 	args := &models.PlacementArgs{PlacementGroup: apiPlacementGroup}
 
-	return filters.FilterByPlacementGroup(ctx, tx, args, models.NewCandidates(candidates))
+	got := models.NewCandidates(candidates)
+	stages := []engine.Stage{
+		{
+			Condition: filters.HasPlacementGroup,
+			Filter:    filters.LoadPlacementGroupMembers,
+		},
+		{
+			Condition: filters.HasPlacementGroup,
+			Filter:    filters.FilterByPolicyAndRigor,
+		},
+	}
+
+	for _, stage := range stages {
+		if !stage.Condition(args) {
+			continue
+		}
+
+		var err error
+		got, err = stage.Filter(ctx, tx, args, got)
+		if err != nil {
+			return models.Candidates{}, err
+		}
+	}
+
+	return got, nil
 }
 
 type filteringSuite struct {
@@ -635,7 +660,7 @@ func (s *filteringSuite) TestFilter() {
 				return err
 			}
 
-			got, err := applyPlacementGroupStage(ctx, tx, apiPlacementGroup, tt.args.candidates)
+			got, err := applyPlacementGroupStages(ctx, tx, apiPlacementGroup, tt.args.candidates)
 			if tt.wantErr {
 				_, isNoCandidates := errors.AsType[*filters.NoCandidatesError](err)
 				s.True(isNoCandidates, "Expected a NoCandidatesError, got: %v", err)

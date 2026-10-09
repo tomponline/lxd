@@ -33,8 +33,18 @@ func runMissingInputTests(t *testing.T, filter engine.FilterStage, tests []missi
 	}
 }
 
-func TestFilterByPlacementGroupRequiresInputs(t *testing.T) {
-	runMissingInputTests(t, filters.FilterByPlacementGroup, []missingInputTest{
+func TestFilterByClusterGroupRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.FilterByClusterGroup, []missingInputTest{
+		{
+			name:    "no cluster group name",
+			args:    models.PlacementArgs{},
+			wantErr: "Missing cluster group name",
+		},
+	})
+}
+
+func TestLoadPlacementGroupMembersRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.LoadPlacementGroupMembers, []missingInputTest{
 		{
 			name:    "no placement group",
 			args:    models.PlacementArgs{},
@@ -57,12 +67,29 @@ func TestFilterByPlacementGroupRequiresInputs(t *testing.T) {
 	})
 }
 
-func TestFilterByClusterGroupRequiresInputs(t *testing.T) {
-	runMissingInputTests(t, filters.FilterByClusterGroup, []missingInputTest{
+func TestFilterByPolicyAndRigorRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.FilterByPolicyAndRigor, []missingInputTest{
 		{
-			name:    "no cluster group name",
+			name:    "no placement group",
 			args:    models.PlacementArgs{},
-			wantErr: "Missing cluster group name",
+			wantErr: "Missing placement group",
+		},
+		{
+			name: "placement group members not loaded",
+			args: models.PlacementArgs{
+				PlacementGroup: &api.PlacementGroup{Name: "pg1"},
+			},
+			wantErr: "Missing placement group members",
+		},
+		{
+			name: "failure domains not loaded",
+			args: models.PlacementArgs{
+				MemberToInst: map[int64][]int64{},
+				PlacementGroup: &api.PlacementGroup{
+					Config: map[string]string{"scope": api.PlacementScopeFailureDomain},
+				},
+			},
+			wantErr: "Missing failure domains of cluster members",
 		},
 	})
 }

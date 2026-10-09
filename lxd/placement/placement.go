@@ -50,9 +50,14 @@ func PlaceInstance(ctx context.Context, tx *db.ClusterTx, req Request) (*db.Node
 			Filter:    filters.FilterByClusterGroup,
 		},
 		{
-			Label:     "placement group",
+			Label:     "placement group members",
 			Condition: filters.HasPlacementGroup,
-			Filter:    filters.FilterByPlacementGroup,
+			Filter:    filters.LoadPlacementGroupMembers,
+		},
+		{
+			Label:     "placement policy and rigor",
+			Condition: filters.HasPlacementGroup,
+			Filter:    filters.FilterByPolicyAndRigor,
 		},
 		{
 			Label:  "least loaded order",
