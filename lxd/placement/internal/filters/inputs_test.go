@@ -110,3 +110,13 @@ func TestFilterByPolicyAndRigorRequiresInputs(t *testing.T) {
 		},
 	})
 }
+
+func TestFilterBySpreadWithinDomainRequiresInputs(t *testing.T) {
+	runMissingInputTests(t, filters.FilterBySpreadWithinDomain, []missingInputTest{
+		{
+			name:    "placement group members not loaded",
+			args:    models.PlacementArgs{},
+			wantErr: "Missing placement group members",
+		},
+	})
+}

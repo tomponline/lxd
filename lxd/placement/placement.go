@@ -69,6 +69,11 @@ func PlaceInstance(ctx context.Context, tx *db.ClusterTx, req Request) (*db.Node
 			Filter:    filters.FilterByPolicyAndRigor,
 		},
 		{
+			Label:     "spread within failure domain",
+			Condition: filters.HasFailureDomainScope,
+			Filter:    filters.FilterBySpreadWithinDomain,
+		},
+		{
 			Label:  "least loaded order",
 			Filter: filters.OrderByLeastLoaded,
 		},

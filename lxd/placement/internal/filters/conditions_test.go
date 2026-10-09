@@ -95,3 +95,31 @@ func TestHasPlacementGroupAndExcludedFailureDomains(t *testing.T) {
 		},
 	})
 }
+
+func TestHasFailureDomainScope(t *testing.T) {
+	runConditionTests(t, filters.HasFailureDomainScope, []conditionTest{
+		{
+			name: "no placement group",
+			args: models.PlacementArgs{},
+			want: false,
+		},
+		{
+			name: "host scope",
+			args: models.PlacementArgs{
+				PlacementGroup: &api.PlacementGroup{
+					Config: map[string]string{"scope": api.PlacementScopeHost},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "failure domain scope",
+			args: models.PlacementArgs{
+				PlacementGroup: &api.PlacementGroup{
+					Config: map[string]string{"scope": api.PlacementScopeFailureDomain},
+				},
+			},
+			want: true,
+		},
+	})
+}

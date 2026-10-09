@@ -2,6 +2,7 @@ package filters
 
 import (
 	"github.com/canonical/lxd/lxd/placement/internal/models"
+	"github.com/canonical/lxd/shared/api"
 )
 
 // HasPlacementGroup reports whether the instance belongs to a placement group.
@@ -19,4 +20,9 @@ func HasClusterGroupWithoutPlacementGroup(args *models.PlacementArgs) bool {
 // exclude list applies to the instance.
 func HasPlacementGroupAndExcludedFailureDomains(args *models.PlacementArgs) bool {
 	return HasPlacementGroup(args) && len(args.ExcludedFailureDomains) > 0
+}
+
+// HasFailureDomainScope reports whether the placement group applies its policy to failure domains.
+func HasFailureDomainScope(args *models.PlacementArgs) bool {
+	return HasPlacementGroup(args) && args.PlacementGroup.Config["scope"] == api.PlacementScopeFailureDomain
 }
