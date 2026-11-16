@@ -4199,7 +4199,11 @@ func (n *ovn) InstanceDevicePortAdd(opts *OVNInstanceNICSetupOpts, securityACLsR
 				continue // No qualifying target IP from DNS records.
 			}
 
-			err = client.LogicalRouterDNATSNATAdd(n.getRouterName(), ip, ip, true, true)
+			err = client.LogicalRouterDNATSNATAdd(n.getRouterName(), openvswitch.OVNRouterNAT{
+				ExternalIP: ip,
+				LogicalIP:  ip,
+				Stateless:  true,
+			}, true)
 			if err != nil {
 				return "", err
 			}
@@ -4263,7 +4267,11 @@ func (n *ovn) InstanceDevicePortAdd(opts *OVNInstanceNICSetupOpts, securityACLsR
 		// DNAT doesn't support whole subnets.
 		if slices.Contains([]string{"l2proxy", ""}, opts.UplinkConfig["ovn.ingress_mode"]) {
 			err = SubnetIterate(externalRoute, func(ip net.IP) error {
-				err = client.LogicalRouterDNATSNATAdd(n.getRouterName(), ip, ip, true, true)
+				err = client.LogicalRouterDNATSNATAdd(n.getRouterName(), openvswitch.OVNRouterNAT{
+					ExternalIP: ip,
+					LogicalIP:  ip,
+					Stateless:  true,
+				}, true)
 				if err != nil {
 					return err
 				}

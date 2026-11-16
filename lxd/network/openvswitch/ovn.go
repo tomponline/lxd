@@ -183,6 +183,15 @@ type OVNRouterRoute struct {
 	Discard bool
 }
 
+// OVNRouterNAT represents a DNAT_AND_SNAT rule on a logical router.
+type OVNRouterNAT struct {
+	ExternalIP  net.IP
+	LogicalIP   net.IP
+	LogicalPort OVNSwitchPort    // Empty for centralized NAT.
+	ExternalMAC net.HardwareAddr // Required when LogicalPort is set.
+	Stateless   bool
+}
+
 // OVNRouterPolicy represents a router policy.
 type OVNRouterPolicy struct {
 	Priority int
@@ -472,15 +481,19 @@ func (o *OVN) LogicalRouterSNATDeleteAll(routerName OVNRouter) error {
 	return nil
 }
 
-// LogicalRouterDNATSNATAdd adds a DNAT_AND_SNAT rule to a logical router to translate packets from extIP to intIP.
-func (o *OVN) LogicalRouterDNATSNATAdd(routerName OVNRouter, extIP net.IP, intIP net.IP, stateless bool, mayExist bool) error {
+// LogicalRouterDNATSNATAdd adds a DNAT_AND_SNAT rule to a logical router.
+func (o *OVN) LogicalRouterDNATSNATAdd(routerName OVNRouter, nat OVNRouterNAT, mayExist bool) error {
+	if (nat.LogicalPort == "") != (len(nat.ExternalMAC) == 0) {
+		return errors.New("Logical port and external MAC must be specified together")
+	}
+
 	if mayExist {
 		// There appears to be a bug in ovn-nbctl where running lr-nat-del as part of the same command as
 		// lr-nat-add doesn't take account the changes by lr-nat-del, and so you can end up with errors
 		// if a NAT entry already exists. So we run them as separate command invocations.
 		// There can be left over dnat_and_snat entries if an instance was stopped when the ovn-nb DB
 		// was not reachable.
-		_, err := o.nbctl("--if-exists", "lr-nat-del", string(routerName), "dnat_and_snat", extIP.String())
+		_, err := o.nbctl("--if-exists", "lr-nat-del", string(routerName), "dnat_and_snat", nat.ExternalIP.String())
 		if err != nil {
 			return err
 		}
@@ -488,11 +501,16 @@ func (o *OVN) LogicalRouterDNATSNATAdd(routerName OVNRouter, extIP net.IP, intIP
 
 	args := []string{}
 
-	if stateless {
+	if nat.Stateless {
 		args = append(args, "--stateless")
 	}
 
-	_, err := o.nbctl(append(args, "lr-nat-add", string(routerName), "dnat_and_snat", extIP.String(), intIP.String())...)
+	args = append(args, "lr-nat-add", string(routerName), "dnat_and_snat", nat.ExternalIP.String(), nat.LogicalIP.String())
+	if nat.LogicalPort != "" {
+		args = append(args, string(nat.LogicalPort), nat.ExternalMAC.String())
+	}
+
+	_, err := o.nbctl(args...)
 	if err != nil {
 		return err
 	}
