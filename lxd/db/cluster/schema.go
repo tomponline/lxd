@@ -360,6 +360,14 @@ CREATE TABLE "networks_forwards_config" (
 	UNIQUE (network_forward_id, key),
 	FOREIGN KEY (network_forward_id) REFERENCES "networks_forwards" (id) ON DELETE CASCADE
 );
+CREATE TABLE networks_forwards_instances (
+	network_forward_id INTEGER PRIMARY KEY NOT NULL,
+	instance_id INTEGER NOT NULL,
+	device_name TEXT NOT NULL,
+	FOREIGN KEY (network_forward_id) REFERENCES networks_forwards (id) ON DELETE CASCADE,
+	FOREIGN KEY (instance_id) REFERENCES instances (id) ON DELETE CASCADE
+);
+CREATE INDEX networks_forwards_instances_instance_id_idx ON networks_forwards_instances (instance_id);
 CREATE TABLE networks_load_balancer_pools (
 	id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
 	network_id INTEGER NOT NULL,
@@ -852,5 +860,5 @@ CREATE TABLE "warnings" (
 );
 CREATE UNIQUE INDEX warnings_unique_node_id_project_id_entity_type_code_entity_id_type_code ON warnings(IFNULL(node_id, -1), IFNULL(project_id, -1), entity_type_code, entity_id, type_code);
 
-INSERT INTO schema (version, updated_at) VALUES (92, strftime("%s"))
+INSERT INTO schema (version, updated_at) VALUES (93, strftime("%s"))
 `

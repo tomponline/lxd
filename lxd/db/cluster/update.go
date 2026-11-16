@@ -137,6 +137,23 @@ var updates = map[int]schema.Update{
 	90: updateFromV89,
 	91: updateFromV90,
 	92: updateFromV91,
+	93: updateFromV92,
+}
+
+func updateFromV92(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+CREATE TABLE networks_forwards_instances (
+	network_forward_id INTEGER PRIMARY KEY NOT NULL,
+	instance_id INTEGER NOT NULL,
+	device_name TEXT NOT NULL,
+	FOREIGN KEY (network_forward_id) REFERENCES networks_forwards (id) ON DELETE CASCADE,
+	FOREIGN KEY (instance_id) REFERENCES instances (id) ON DELETE CASCADE
+);
+
+CREATE INDEX networks_forwards_instances_instance_id_idx ON networks_forwards_instances (instance_id);
+`)
+
+	return err
 }
 
 func updateFromV91(ctx context.Context, tx *sql.Tx) error {
