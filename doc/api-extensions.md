@@ -3831,6 +3831,12 @@ Adds support for `recursion=2` on `GET /1.0/cluster/members`. In addition to the
 
 The state of all members is fetched in parallel by the member handling the request. The `state` field is `null` for offline members and for members whose state could not be retrieved.
 
+(extension-network-forward-instance-nat)=
+## `network_forward_instance_nat`
+
+Adds the `target_instance` and `target_device` configuration keys to OVN network forwards.
+Together, they target the whole listen address at an instance NIC using DNAT and SNAT.
+
 (extension-instance-microvm)=
 ## `instance_microvm`
 
