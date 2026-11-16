@@ -2,15 +2,21 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/db"
+	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
+	"github.com/canonical/lxd/lxd/db/query"
+	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/revert"
 )
@@ -59,13 +65,112 @@ func (n *ovn) forwardFlattenVIPs(listenAddress net.IP, defaultTargetAddress net.
 }
 
 // forwardValidate validates the forward request.
-func (n *ovn) forwardValidate(listenAddress net.IP, forward api.NetworkForwardPut) ([]*forwardPortMap, error) {
+func (n *ovn) forwardValidate(listenAddress net.IP, forward api.NetworkForwardPut, forwardID int64) ([]*forwardPortMap, error) {
 	err := n.checkAddressNotInOVNRange(listenAddress)
 	if err != nil {
 		return nil, err
 	}
 
-	return n.common.forwardValidate(listenAddress, forward)
+	portMaps, err := n.common.forwardValidate(listenAddress, forward)
+	if err != nil || forward.Config["target_instance"] == "" {
+		return portMaps, err
+	}
+
+	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return n.forwardNATValidate(ctx, tx, listenAddress, forwardID, forward)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return portMaps, nil
+}
+
+// forwardNATValidate must run in the same transaction as a forward write to prevent duplicate targets.
+func (n *ovn) forwardNATValidate(ctx context.Context, tx *db.ClusterTx, listenAddress net.IP, forwardID int64, forward api.NetworkForwardPut) error {
+	family := "ipv4"
+	if listenAddress.To4() == nil {
+		family = "ipv6"
+	}
+
+	if shared.IsFalseOrEmpty(n.config[family+".nat"]) {
+		return fmt.Errorf("Network %q requires %s.nat=true for instance-targeted forwards", n.name, family)
+	}
+
+	subnetAddress := n.config[family+".address"]
+	if subnetAddress != "" {
+		_, subnet, err := net.ParseCIDR(subnetAddress)
+		if err != nil {
+			return fmt.Errorf("Failed parsing network subnet: %w", err)
+		}
+
+		if subnet.Contains(listenAddress) {
+			return errors.New("Listen address cannot be within the network subnet for an instance-targeted forward")
+		}
+	}
+
+	uplinkAddress := n.config["volatile.network."+family+".address"]
+	if uplinkAddress != "" {
+		uplinkIP := net.ParseIP(uplinkAddress)
+		if uplinkIP == nil {
+			return fmt.Errorf("Invalid network uplink address %q", uplinkAddress)
+		}
+
+		if listenAddress.Equal(uplinkIP) {
+			return errors.New("Listen address cannot be the network uplink address for an instance-targeted forward")
+		}
+	}
+
+	instanceName := forward.Config["target_instance"]
+	deviceName := forward.Config["target_device"]
+	inst, err := dbCluster.GetInstance(ctx, tx.Tx(), n.project, instanceName)
+	if api.StatusErrorCheck(err, http.StatusNotFound) {
+		return api.StatusErrorf(http.StatusBadRequest, "Instance %q does not exist in project %q", instanceName, n.project)
+	}
+
+	if err != nil {
+		return fmt.Errorf("Failed loading target instance: %w", err)
+	}
+
+	instances, err := tx.InstancesToInstanceArgs(ctx, true, *inst)
+	if err != nil {
+		return fmt.Errorf("Failed loading target instance devices: %w", err)
+	}
+
+	args, found := instances[inst.ID]
+	if !found {
+		return fmt.Errorf("Failed loading target instance %q", instanceName)
+	}
+
+	devices := instancetype.ExpandInstanceDevices(args.Devices, args.Profiles)
+	device, found := devices[deviceName]
+	if !found || device["type"] != "nic" || !NICUsesNetwork(device, &api.Network{Name: n.name}) {
+		return fmt.Errorf("Device %q is not a NIC connected to network %q", deviceName, n.name)
+	}
+
+	return query.Scan(ctx, tx.Tx(), `
+SELECT networks_forwards.listen_address
+FROM networks_forwards_instances
+JOIN networks_forwards ON networks_forwards.id = networks_forwards_instances.network_forward_id
+WHERE networks_forwards_instances.instance_id = ? AND networks_forwards_instances.device_name = ? AND networks_forwards.id != ?
+`, func(scan func(dest ...any) error) error {
+		var existingAddress string
+		err := scan(&existingAddress)
+		if err != nil {
+			return err
+		}
+
+		existingIP := net.ParseIP(existingAddress)
+		if existingIP == nil {
+			return fmt.Errorf("Invalid existing forward listen address %q", existingAddress)
+		}
+
+		if (existingIP.To4() != nil) == (listenAddress.To4() != nil) {
+			return fmt.Errorf("Instance %q device %q already has a forward for %s", instanceName, deviceName, family)
+		}
+
+		return nil
+	}, inst.ID, deviceName, forwardID)
 }
 
 // ForwardCreate creates a network forward.
@@ -92,9 +197,13 @@ func (n *ovn) ForwardCreate(forward api.NetworkForwardsPost, clientType request.
 		// If address was automatically allocated, update the forward's listen address.
 		forward.ListenAddress = listenIPAddress.String()
 
-		portMaps, err := n.forwardValidate(listenIPAddress, forward.NetworkForwardPut)
+		portMaps, err := n.forwardValidate(listenIPAddress, forward.NetworkForwardPut, -1)
 		if err != nil {
 			return nil, err
+		}
+
+		if forward.Config["target_instance"] != "" {
+			return nil, api.StatusErrorf(http.StatusNotImplemented, "Instance-targeted forwards are not yet supported")
 		}
 
 		client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
@@ -190,9 +299,13 @@ func (n *ovn) ForwardUpdate(listenAddress string, req api.NetworkForwardPut, cli
 			return err
 		}
 
-		portMaps, err := n.forwardValidate(net.ParseIP(curForward.ListenAddress), req)
+		portMaps, err := n.forwardValidate(net.ParseIP(curForward.ListenAddress), req, curForwardID)
 		if err != nil {
 			return err
+		}
+
+		if req.Config["target_instance"] != "" {
+			return api.StatusErrorf(http.StatusNotImplemented, "Instance-targeted forwards are not yet supported")
 		}
 
 		curForwardEtagHash, err := util.EtagHash(curForward.Etag())
@@ -228,7 +341,7 @@ func (n *ovn) ForwardUpdate(listenAddress string, req api.NetworkForwardPut, cli
 
 		revert.Add(func() {
 			// Apply old settings to OVN on failure.
-			portMaps, err := n.forwardValidate(net.ParseIP(curForward.ListenAddress), curForward.Writable())
+			portMaps, err := n.forwardValidate(net.ParseIP(curForward.ListenAddress), curForward.Writable(), curForwardID)
 			if err == nil {
 				vips := n.forwardFlattenVIPs(net.ParseIP(curForward.ListenAddress), net.ParseIP(curForward.Config["target_address"]), portMaps)
 				_ = client.LoadBalancerApply(n.getLoadBalancerName(curForward.ListenAddress), []openvswitch.OVNRouter{n.getRouterName()}, []openvswitch.OVNSwitch{n.getIntSwitchName()}, vips...)
