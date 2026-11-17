@@ -4981,9 +4981,27 @@ func (n *ovn) handleDependencyChange(uplinkName string, uplinkConfig map[string]
 				return fmt.Errorf("Failed adding instance NIC ingress mode l2proxy rules: %w", err)
 			}
 		} else {
-			// Remove all DNAT_AND_SNAT rules if not using l2proxy ingress mode, as currently we only
-			// use DNAT_AND_SNAT rules for this feature so it is safe to do.
-			err = client.LogicalRouterDNATSNATDeleteAll(n.getRouterName())
+			var forwardIPs []net.IP
+			err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				forwards, err := tx.GetNetworkForwards(ctx, n.ID(), false)
+				if err != nil {
+					return err
+				}
+
+				for _, forward := range forwards {
+					if forward.Config["target_instance"] != "" {
+						forwardIPs = append(forwardIPs, net.ParseIP(forward.ListenAddress))
+					}
+				}
+
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("Failed loading network forwards: %w", err)
+			}
+
+			// Remove NIC l2proxy rules without deleting NAT-mode forwards.
+			err = client.LogicalRouterDNATSNATDeleteAll(n.getRouterName(), forwardIPs...)
 			if err != nil {
 				return fmt.Errorf("Failed deleting instance NIC ingress mode l2proxy rules: %w", err)
 			}

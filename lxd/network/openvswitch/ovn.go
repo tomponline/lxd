@@ -462,8 +462,36 @@ func (o *OVN) LogicalRouterSNATAdd(routerName OVNRouter, intNet *net.IPNet, extI
 	return nil
 }
 
-// LogicalRouterDNATSNATDeleteAll deletes all DNAT_AND_SNAT rules from a logical router.
-func (o *OVN) LogicalRouterDNATSNATDeleteAll(routerName OVNRouter) error {
+// LogicalRouterDNATSNATDeleteAll deletes DNAT_AND_SNAT rules except those with an excluded external IP.
+func (o *OVN) LogicalRouterDNATSNATDeleteAll(routerName OVNRouter, except ...net.IP) error {
+	if len(except) > 0 {
+		natUUIDs, err := o.logicalRouterDNATSNATUUIDs(routerName)
+		if err != nil {
+			return err
+		}
+
+		args := []string{}
+		for externalIP, ids := range natUUIDs {
+			if slices.ContainsFunc(except, func(ip net.IP) bool { return ip.Equal(net.ParseIP(externalIP)) }) {
+				continue
+			}
+
+			if len(args) > 0 {
+				args = append(args, "--")
+			}
+
+			args = append(args, "remove", "logical_router", string(routerName), "nat")
+			args = append(args, ids...)
+		}
+
+		if len(args) == 0 {
+			return nil
+		}
+
+		_, err = o.nbctl(args...)
+		return err
+	}
+
 	_, err := o.nbctl("--if-exists", "lr-nat-del", string(routerName), "dnat_and_snat")
 	if err != nil {
 		return err

@@ -188,7 +188,9 @@ func TestForwardNATApply(t *testing.T) {
 			fi
 			;;
 		*" get logical_router "*)
-			if [ "$OVN_TEST_RACE_ADD" = 1 ] && [ -f "$OVN_TEST_RACE_MARKER" ]; then
+			if [ "$OVN_TEST_INGRESS_CLEANUP" = 1 ]; then
+				printf '%s\n' '[22222222-2222-2222-2222-222222222222,33333333-3333-3333-3333-333333333333,44444444-4444-4444-4444-444444444444]'
+			elif [ "$OVN_TEST_RACE_ADD" = 1 ] && [ -f "$OVN_TEST_RACE_MARKER" ]; then
 				printf '%s\n' '[22222222-2222-2222-2222-222222222222]'
 			elif [ -f "$OVN_TEST_NAT_MARKER" ]; then
 				printf '%s\n' '[22222222-2222-2222-2222-222222222222]'
@@ -197,7 +199,12 @@ func TestForwardNATApply(t *testing.T) {
 			fi
 			;;
 		*" list nat "*)
-			if [ "$OVN_TEST_RACE_ADD" = 1 ] && [ -f "$OVN_TEST_RACE_MARKER" ]; then
+			if [ "$OVN_TEST_INGRESS_CLEANUP" = 1 ]; then
+				printf '%s\n' \
+					'22222222-2222-2222-2222-222222222222,dnat_and_snat,192.0.2.10' \
+					'33333333-3333-3333-3333-333333333333,dnat_and_snat,2001:db8::10' \
+					'44444444-4444-4444-4444-444444444444,dnat_and_snat,198.51.100.10'
+			elif [ "$OVN_TEST_RACE_ADD" = 1 ] && [ -f "$OVN_TEST_RACE_MARKER" ]; then
 				printf '%s\n' '22222222-2222-2222-2222-222222222222,dnat_and_snat,192.0.2.10'
 			elif [ -f "$OVN_TEST_NAT_MARKER" ]; then
 				printf '%s\n' '22222222-2222-2222-2222-222222222222,dnat_and_snat,192.0.2.10'
@@ -426,6 +433,55 @@ func TestForwardNATApply(t *testing.T) {
 
 		err := n.forwardNATApply(net.ParseIP("192.0.2.10"))
 		require.ErrorContains(t, err, "Forward state keeps changing")
+	})
+
+	t.Run("routed ingress cleanup preserves NAT forwards only", func(t *testing.T) {
+		clearNATState(t)
+		t.Setenv("OVN_TEST_INGRESS_CLEANUP", "1")
+		err := os.WriteFile(logPath, nil, 0o600)
+		require.NoError(t, err)
+
+		err = n.handleDependencyChange("uplink", map[string]string{"ovn.ingress_mode": "routed"}, []string{"ovn.ingress_mode"})
+		require.NoError(t, err)
+		log, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		output := string(log)
+		require.Contains(t, output, "remove\nlogical_router\n"+string(n.getRouterName())+"\nnat\n44444444-4444-4444-4444-444444444444\n")
+		mutation := output[strings.Index(output, "\nremove\n"):]
+		require.NotContains(t, mutation, "22222222-2222-2222-2222-222222222222")
+		require.NotContains(t, mutation, "33333333-3333-3333-3333-333333333333")
+		require.NotContains(t, output, "\nlr-nat-del\n")
+
+		err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			id, _, err := tx.GetNetworkForward(ctx, networkID, false, "192.0.2.10")
+			if err != nil {
+				return err
+			}
+
+			return tx.UpdateNetworkForward(ctx, networkID, id, api.NetworkForwardPut{Config: map[string]string{"target_address": "10.0.0.2"}})
+		})
+		require.NoError(t, err)
+		defer func() {
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				id, _, err := tx.GetNetworkForward(ctx, networkID, false, "192.0.2.10")
+				if err != nil {
+					return err
+				}
+
+				return tx.UpdateNetworkForward(ctx, networkID, id, api.NetworkForwardPut{Config: map[string]string{"target_instance": "c1", "target_device": "eth0"}})
+			})
+			require.NoError(t, err)
+		}()
+		err = os.WriteFile(logPath, nil, 0o600)
+		require.NoError(t, err)
+		err = n.handleDependencyChange("uplink", map[string]string{"ovn.ingress_mode": "routed"}, []string{"ovn.ingress_mode"})
+		require.NoError(t, err)
+		log, err = os.ReadFile(logPath)
+		require.NoError(t, err)
+		output = string(log)
+		mutation = output[strings.Index(output, "\nremove\n"):]
+		require.Contains(t, mutation, "22222222-2222-2222-2222-222222222222")
+		require.NotContains(t, mutation, "33333333-3333-3333-3333-333333333333")
 	})
 
 	t.Run("mode transitions and rollback", func(t *testing.T) {

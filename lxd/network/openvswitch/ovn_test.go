@@ -5,11 +5,110 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestLogicalRouterDNATSNATDeleteAll(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "args")
+	script := `#!/bin/sh
+printf '%s\n' "$@" >> "$OVN_TEST_LOG"
+printf '%s\n' --- >> "$OVN_TEST_LOG"
+case " $* " in
+	*" get logical_router "*)
+		if [ "$OVN_TEST_FAIL" = lookup ]; then echo 'router lookup failed' >&2; exit 1; fi
+		printf '%s\n' "$OVN_TEST_IDS"
+		;;
+	*" list nat "*) printf '%s\n' "$OVN_TEST_ROWS" ;;
+	*" remove logical_router "*)
+		if [ "$OVN_TEST_FAIL" = delete ]; then echo 'NAT deletion failed' >&2; exit 1; fi
+		;;
+esac
+`
+	err := os.WriteFile(filepath.Join(dir, "ovn-nbctl"), []byte(script), 0o755)
+	require.NoError(t, err)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OVN_TEST_LOG", logPath)
+
+	const ipv4ID = "11111111-1111-1111-1111-111111111111"
+	const ipv6ID = "22222222-2222-2222-2222-222222222222"
+	const snatID = "33333333-3333-3333-3333-333333333333"
+	const duplicateID = "44444444-4444-4444-4444-444444444444"
+	tests := []struct {
+		name    string
+		except  []net.IP
+		empty   bool
+		fail    string
+		wantErr string
+	}{
+		{name: "no exclusions uses bulk deletion"},
+		{name: "preserve IPv4", except: []net.IP{net.ParseIP("192.0.2.10")}},
+		{name: "preserve equivalent IPv6", except: []net.IP{net.ParseIP("2001:db8::10")}},
+		{name: "preserve all forwards", except: []net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")}},
+		{name: "unmatched exclusion", except: []net.IP{net.ParseIP("192.0.2.99")}},
+		{name: "empty router", except: []net.IP{net.ParseIP("192.0.2.10")}, empty: true},
+		{name: "lookup failure", except: []net.IP{net.ParseIP("192.0.2.10")}, fail: "lookup", wantErr: "router lookup failed"},
+		{name: "deletion failure", except: []net.IP{net.ParseIP("192.0.2.10")}, fail: "delete", wantErr: "NAT deletion failed"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ids := []string{ipv4ID, ipv6ID, snatID, duplicateID}
+			if tt.empty {
+				ids = nil
+			}
+
+			t.Setenv("OVN_TEST_IDS", "["+strings.Join(ids, ",")+"]")
+			t.Setenv("OVN_TEST_ROWS", ipv4ID+",dnat_and_snat,192.0.2.10\n"+
+				ipv6ID+",dnat_and_snat,2001:0db8:0:0:0:0:0:10\n"+
+				snatID+",snat,192.0.2.20\n"+duplicateID+",dnat_and_snat,192.0.2.10")
+			t.Setenv("OVN_TEST_FAIL", tt.fail)
+			require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
+			ovn := &OVN{nbDBAddr: "tcp:127.0.0.1:6641"}
+			err := ovn.LogicalRouterDNATSNATDeleteAll("router1", tt.except...)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			log, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			output := string(log)
+			if len(tt.except) == 0 {
+				require.Contains(t, output, "--if-exists\nlr-nat-del\nrouter1\ndnat_and_snat\n")
+				require.NotContains(t, output, "\nget\n")
+				return
+			}
+
+			require.NotContains(t, output, "\nlr-nat-del\n")
+			mutations := strings.Split(output, "---\n")[1:]
+			if !tt.empty {
+				mutations = mutations[1:]
+			}
+
+			deletions := strings.Join(mutations, "---\n")
+			require.NotContains(t, deletions, snatID)
+			if tt.empty {
+				require.NotContains(t, deletions, "\nremove\n")
+				return
+			}
+
+			for _, rule := range []struct {
+				id string
+				ip string
+			}{{ipv4ID, "192.0.2.10"}, {ipv6ID, "2001:db8::10"}, {duplicateID, "192.0.2.10"}} {
+				preserved := slices.ContainsFunc(tt.except, func(ip net.IP) bool { return ip.Equal(net.ParseIP(rule.ip)) })
+				require.Equal(t, !preserved, strings.Contains(deletions, rule.id), "Unexpected deletion for %s", rule.ip)
+			}
+		})
+	}
+}
 
 func TestLogicalRouterDNATSNATAdd(t *testing.T) {
 	dir := t.TempDir()
