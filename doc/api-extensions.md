@@ -3837,6 +3837,10 @@ The state of all members is fetched in parallel by the member handling the reque
 Adds the `target_instance` and `target_device` configuration keys to OVN network forwards.
 Together, they target the whole listen address at an instance NIC using DNAT and SNAT.
 
+Creating an instance-targeted forward, changing its target instance or NIC, removing the instance target, and deleting the forward require `can_edit` on the network.
+
+Deleting a targeted instance, or completing a copy-based move that deletes the source instance, removes the target association and its OVN NAT rule. The network forward and its listen address remain configured without a target.
+
 (extension-instance-microvm)=
 ## `instance_microvm`
 
