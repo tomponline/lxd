@@ -19,6 +19,7 @@ import (
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
+	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
@@ -51,6 +52,98 @@ func TestForwardValidateInstanceConfig(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestOVNUpdateNATWithForwards(t *testing.T) {
+	cluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	var networkID, otherNetworkID int64
+	err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		networkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn0", "", db.NetworkTypeOVN, nil)
+		if err != nil {
+			return err
+		}
+
+		otherNetworkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn1", "", db.NetworkTypeOVN, nil)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.Tx().ExecContext(ctx, `INSERT INTO instances (node_id, name, architecture, type, project_id, description) VALUES (1, 'c1', 1, 0, 1, '')`)
+		return err
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		address      string
+		natForward   bool
+		otherNetwork bool
+		key          string
+		value        string
+		reject       bool
+	}{
+		{name: "IPv4 NAT forward", address: "192.0.2.10", natForward: true, key: "ipv4.nat", value: "false", reject: true},
+		{name: "IPv6 NAT forward", address: "2001:db8::10", natForward: true, key: "ipv6.nat", value: "false", reject: true},
+		{name: "unset NAT", address: "192.0.2.10", natForward: true, key: "ipv4.nat", reject: true},
+		{name: "alternate false value", address: "192.0.2.10", natForward: true, key: "ipv4.nat", value: "0", reject: true},
+		{name: "IPv4 forward permits disabling IPv6", address: "192.0.2.10", natForward: true, key: "ipv6.nat", value: "false"},
+		{name: "IPv6 forward permits disabling IPv4", address: "2001:db8::10", natForward: true, key: "ipv4.nat", value: "false"},
+		{name: "LB forward permits disabling NAT", address: "192.0.2.10", key: "ipv4.nat", value: "false"},
+		{name: "no forwards", key: "ipv4.nat", value: "false"},
+		{name: "another network", address: "192.0.2.10", natForward: true, otherNetwork: true, key: "ipv4.nat", value: "false"},
+		{name: "unrelated update", address: "192.0.2.10", natForward: true, key: "user.note", value: "updated"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				_, err := tx.Tx().ExecContext(ctx, `DELETE FROM networks_forwards`)
+				if err != nil || tt.address == "" {
+					return err
+				}
+
+				id := networkID
+				if tt.otherNetwork {
+					id = otherNetworkID
+				}
+
+				config := map[string]string{"target_address": "10.0.0.2"}
+				if tt.natForward {
+					config = map[string]string{"target_instance": "c1", "target_device": "eth0"}
+				}
+
+				_, err = tx.CreateNetworkForward(ctx, id, false, &api.NetworkForwardsPost{
+					ListenAddress: tt.address, NetworkForwardPut: api.NetworkForwardPut{Config: config},
+				})
+				return err
+			})
+			require.NoError(t, err)
+
+			// Pending network notifications exercise accepted updates without requiring OVN setup.
+			n := ovn{common: common{
+				id: networkID, name: "ovn0", project: api.ProjectDefaultName, status: api.NetworkStatusPending,
+				config: map[string]string{"ipv4.nat": "true", "ipv6.nat": "true"},
+				state:  &state.State{DB: &db.DB{Cluster: cluster}}, logger: logger.Log,
+			}}
+			oldConfig := maps.Clone(n.config)
+			config := maps.Clone(n.config)
+			config[tt.key] = tt.value
+			err = n.Update(api.NetworkPut{Config: config}, "", request.ClientTypeOperationNotifier)
+			if tt.reject {
+				require.True(t, api.StatusErrorCheck(err, http.StatusBadRequest), "Unexpected error: %v", err)
+				require.ErrorContains(t, err, `Cannot disable "`+tt.key+`"`)
+				require.ErrorContains(t, err, tt.address)
+				require.Equal(t, oldConfig, n.config)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, config, n.config)
 			}
 		})
 	}

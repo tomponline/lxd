@@ -3490,6 +3490,47 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 		return nil // Nothing changed.
 	}
 
+	disabledNATKeys := []string{}
+	for _, key := range []string{"ipv4.nat", "ipv6.nat"} {
+		if slices.Contains(changedKeys, key) && shared.IsFalseOrEmpty(newNetwork.Config[key]) {
+			disabledNATKeys = append(disabledNATKeys, key)
+		}
+	}
+
+	if len(disabledNATKeys) > 0 {
+		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			forwards, err := tx.GetNetworkForwards(ctx, n.ID(), false)
+			if err != nil {
+				return fmt.Errorf("Failed loading network forwards: %w", err)
+			}
+
+			for _, forward := range forwards {
+				if forward.Config["target_instance"] == "" {
+					continue
+				}
+
+				listenIP := net.ParseIP(forward.ListenAddress)
+				if listenIP == nil {
+					return fmt.Errorf("Invalid network forward listen address %q", forward.ListenAddress)
+				}
+
+				key := "ipv4.nat"
+				if listenIP.To4() == nil {
+					key = "ipv6.nat"
+				}
+
+				if slices.Contains(disabledNATKeys, key) {
+					return api.StatusErrorf(http.StatusBadRequest, "Cannot disable %q while instance-targeted network forward %q exists", key, forward.ListenAddress)
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	// Check that the uplink volatile IPs haven't been removed incorrectly.
 	for _, keyPrefix := range []string{"ipv4", "ipv6"} {
 		networkAddrKey := keyPrefix + ".address"
