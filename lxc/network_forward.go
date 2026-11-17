@@ -91,6 +91,7 @@ func (c *cmdNetworkForwardList) columns() []cli.ShorthandColumn[api.NetworkForwa
 		{Shorthand: 'l', Name: "LISTEN ADDRESS", Data: c.listenAddressColumnData},
 		{Shorthand: 'd', Name: "DESCRIPTION", Data: c.descriptionColumnData},
 		{Shorthand: 't', Name: "DEFAULT TARGET ADDRESS", Data: c.defaultTargetAddressColumnData},
+		{Shorthand: 'i', Name: "TARGET INSTANCE", Data: c.targetInstanceColumnData},
 		{Shorthand: 'p', Name: "PORTS", Data: c.portsColumnData},
 	}
 }
@@ -182,6 +183,15 @@ func (c *cmdNetworkForwardList) descriptionColumnData(forward api.NetworkForward
 
 func (c *cmdNetworkForwardList) defaultTargetAddressColumnData(forward api.NetworkForward) string {
 	return forward.Config["target_address"]
+}
+
+func (c *cmdNetworkForwardList) targetInstanceColumnData(forward api.NetworkForward) string {
+	instanceName := forward.Config["target_instance"]
+	if instanceName == "" {
+		return ""
+	}
+
+	return instanceName + "/" + forward.Config["target_device"]
 }
 
 func (c *cmdNetworkForwardList) portsColumnData(forward api.NetworkForward) string {
@@ -282,6 +292,8 @@ func (c *cmdNetworkForwardCreate) command() *cobra.Command {
 	cmd.Long = cli.FormatSection("Description", cmd.Short)
 	cmd.Example = cli.FormatSection("", `lxc network forward create n1 127.0.0.1
 
+lxc network forward create ovn0 192.0.2.10 target_instance=c1 target_device=eth0
+
 lxc network forward create n1 127.0.0.1 < config.yaml
     Create a new network forward for network n1 from config.yaml`)
 
@@ -295,7 +307,7 @@ lxc network forward create n1 127.0.0.1 < config.yaml
 			return c.global.cmpTopLevelResource("network", toComplete)
 		}
 
-		return nil, cobra.ShellCompDirectiveNoFileComp
+		return c.global.cmpNetworkForwardConfigValues(args[0], "", args[1:], toComplete)
 	}
 
 	return cmd
@@ -548,6 +560,10 @@ For backward compatibility, a single configuration key may still be set with:
 
 		if len(args) == 1 {
 			return c.global.cmpNetworkForwards(args[0])
+		}
+
+		if !c.flagIsProperty {
+			return c.global.cmpNetworkForwardConfigValues(args[0], args[1], args[2:], toComplete)
 		}
 
 		return nil, cobra.ShellCompDirectiveNoFileComp
