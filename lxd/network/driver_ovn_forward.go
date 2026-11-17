@@ -255,6 +255,52 @@ WHERE networks_forwards.network_id = ? AND networks_forwards_instances.instance_
 	return nil
 }
 
+// UpdateInstanceForwards reapplies NAT forwards using the instance's current database location.
+func UpdateInstanceForwards(ctx context.Context, s *state.State, instanceID int) error {
+	var networks []ProjectNetwork
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		return query.Scan(ctx, tx.Tx(), `
+SELECT DISTINCT projects.name, networks.name
+FROM networks_forwards_instances
+JOIN networks_forwards ON networks_forwards.id = networks_forwards_instances.network_forward_id
+JOIN networks ON networks.id = networks_forwards.network_id
+JOIN projects ON projects.id = networks.project_id
+WHERE networks_forwards_instances.instance_id = ?
+`, func(scan func(dest ...any) error) error {
+			var network ProjectNetwork
+			err := scan(&network.ProjectName, &network.NetworkName)
+			if err != nil {
+				return err
+			}
+
+			networks = append(networks, network)
+			return nil
+		}, instanceID)
+	})
+	if err != nil {
+		return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+	}
+
+	for _, network := range networks {
+		n, err := LoadByName(s, network.ProjectName, network.NetworkName)
+		if err != nil {
+			return fmt.Errorf("Failed loading network %q in project %q: %w", network.NetworkName, network.ProjectName, err)
+		}
+
+		ovnNetwork, ok := n.(*ovn)
+		if !ok {
+			return fmt.Errorf("Instance-targeted forwards require an OVN network, got %q", n.Type())
+		}
+
+		err = ovnNetwork.forwardNATUpdateForInstance(instanceID)
+		if err != nil {
+			return fmt.Errorf("Failed updating instance-targeted forwards on network %q in project %q: %w", network.NetworkName, network.ProjectName, err)
+		}
+	}
+
+	return nil
+}
+
 // forwardNATDesired returns the NAT rule required by the current database and OVN state.
 func (n *ovn) forwardNATDesired(client *openvswitch.OVN, listenAddress net.IP) (forwardNATState, error) {
 	var forward *api.NetworkForward
