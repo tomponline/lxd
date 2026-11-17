@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/canonical/lxd/lxd/db"
@@ -22,6 +23,55 @@ import (
 
 type containerTestSuite struct {
 	lxdTestSuite
+}
+
+func TestInstanceDeleteNetworkForwardTargetCascade(t *testing.T) {
+	dbCluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	var networkID int64
+	err := dbCluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		networkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn0", "", db.NetworkTypeOVN, nil)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.Tx().ExecContext(ctx, `
+INSERT INTO instances (node_id, name, architecture, type, project_id, description)
+VALUES (1, 'c1', 1, 0, 1, '')`)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.CreateNetworkForward(ctx, networkID, false, &api.NetworkForwardsPost{
+			ListenAddress: "192.0.2.10",
+			NetworkForwardPut: api.NetworkForwardPut{
+				Config: map[string]string{"target_instance": "c1", "target_device": "eth0"},
+			},
+		})
+		return err
+	})
+	require.NoError(t, err)
+
+	err = dbCluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		err := tx.DeleteInstance(ctx, api.ProjectDefaultName, "c1")
+		if err != nil {
+			return err
+		}
+
+		_, forward, err := tx.GetNetworkForward(ctx, networkID, false, "192.0.2.10")
+		if err != nil {
+			return err
+		}
+
+		require.Empty(t, forward.Config["target_instance"])
+		require.Empty(t, forward.Config["target_device"])
+		require.Equal(t, "192.0.2.10", forward.ListenAddress)
+		return nil
+	})
+	require.NoError(t, err)
 }
 
 func (suite *containerTestSuite) TestContainer_ProfilesDefault() {
