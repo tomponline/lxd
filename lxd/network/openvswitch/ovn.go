@@ -677,15 +677,7 @@ func (o *OVN) logicalRouterDNATSNATUpdate(id string, nat OVNRouterNAT) error {
 
 // LogicalRouterDNATSNATDelete deletes a DNAT_AND_SNAT rule from a logical router.
 func (o *OVN) LogicalRouterDNATSNATDelete(routerName OVNRouter, extIPs ...net.IP) error {
-	args := []string{}
-
-	for _, extIP := range extIPs {
-		if len(args) > 0 {
-			args = append(args, "--")
-		}
-
-		args = append(args, "--if-exists", "lr-nat-del", string(routerName), "dnat_and_snat", extIP.String())
-	}
+	args := logicalRouterDNATSNATDeleteAppendArgs(nil, routerName, extIPs...)
 
 	_, err := o.nbctl(args...)
 	if err != nil {
@@ -695,6 +687,17 @@ func (o *OVN) LogicalRouterDNATSNATDelete(routerName OVNRouter, extIPs ...net.IP
 	return nil
 }
 
+func logicalRouterDNATSNATDeleteAppendArgs(args []string, routerName OVNRouter, extIPs ...net.IP) []string {
+	for _, extIP := range extIPs {
+		if len(args) > 0 {
+			args = append(args, "--")
+		}
+
+		args = append(args, "--if-exists", "lr-nat-del", string(routerName), "dnat_and_snat", extIP.String())
+	}
+
+	return args
+}
 
 // LogicalRouterRouteAdd adds a static route to the logical router.
 func (o *OVN) LogicalRouterRouteAdd(routerName OVNRouter, mayExist bool, routes ...OVNRouterRoute) error {
@@ -1695,15 +1698,17 @@ func (o *OVN) LogicalSwitchPortDelete(portName OVNSwitchPort) error {
 	return nil
 }
 
-// LogicalSwitchPortCleanup deletes the named logical switch port and its associated config.
-func (o *OVN) LogicalSwitchPortCleanup(portName OVNSwitchPort, switchName OVNSwitch, switchPortGroupName OVNPortGroup, dnsUUID OVNDNSUUID) error {
+// LogicalSwitchPortCleanup deletes the named logical switch port, its associated config, and forward NAT rules in one transaction.
+func (o *OVN) LogicalSwitchPortCleanup(portName OVNSwitchPort, switchName OVNSwitch, switchPortGroupName OVNPortGroup, dnsUUID OVNDNSUUID, routerName OVNRouter, forwardIPs []net.IP) error {
 	// Remove any existing rules assigned to the entity.
 	removeACLRuleUUIDs, err := o.logicalSwitchPortACLRules(portName)
 	if err != nil {
 		return err
 	}
 
-	args := o.aclRuleDeleteAppendArgs(nil, "port_group", string(switchPortGroupName), removeACLRuleUUIDs)
+	args := logicalRouterDNATSNATDeleteAppendArgs(nil, routerName, forwardIPs...)
+
+	args = o.aclRuleDeleteAppendArgs(args, "port_group", string(switchPortGroupName), removeACLRuleUUIDs)
 
 	// Remove logical switch port.
 	args = o.logicalSwitchPortDeleteAppendArgs(args, portName)

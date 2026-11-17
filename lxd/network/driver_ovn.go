@@ -4624,7 +4624,7 @@ func (n *ovn) InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]n
 // InstanceDevicePortRemove unregisters the NIC device in the OVN database by removing the DNS entry that should
 // have been created during InstanceDevicePortAdd(). If the DNS record exists at remove time then this indicates
 // the NIC device was successfully added and this function also clears any DHCP reservations for the NIC's IPs.
-func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
+func (n *ovn) InstanceDevicePortRemove(instanceID int, opts *OVNInstanceNICSetupOpts) error {
 	instancePortName := n.getInstanceDevicePortName(opts.InstanceUUID, opts.DeviceName)
 
 	client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
@@ -4656,15 +4656,34 @@ func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
 	}
 
 	var uplink *api.Network
-
+	var forwardListenAddresses []string
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Load uplink network config.
+		var err error
 		_, uplink, _, err = tx.GetNetworkInAnyState(ctx, api.ProjectDefaultName, n.config["network"])
+		if err != nil {
+			return fmt.Errorf("Failed loading uplink network %q: %w", n.config["network"], err)
+		}
 
-		return err
+		forwardListenAddresses, err = tx.GetInstanceNetworkForwardListenAddresses(ctx, instanceID, opts.DeviceName)
+		if err != nil {
+			return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+		}
+
+		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("Failed loading uplink network %q: %w", n.config["network"], err)
+		return err
+	}
+
+	forwardIPs := make([]net.IP, 0, len(forwardListenAddresses))
+	for _, listenAddress := range forwardListenAddresses {
+		listenIP := net.ParseIP(listenAddress)
+		if listenIP == nil {
+			return fmt.Errorf("Invalid instance-targeted network forward listen address %q", listenAddress)
+		}
+
+		forwardIPs = append(forwardIPs, listenIP)
 	}
 
 	// Get DNS records.
@@ -4674,7 +4693,7 @@ func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
 	}
 
 	// Cleanup logical switch port and associated config.
-	err = client.LogicalSwitchPortCleanup(instancePortName, n.getIntSwitchName(), acl.OVNIntSwitchPortGroupName(n.ID()), dnsUUID)
+	err = client.LogicalSwitchPortCleanup(instancePortName, n.getIntSwitchName(), acl.OVNIntSwitchPortGroupName(n.ID()), dnsUUID, n.getRouterName(), forwardIPs)
 	if err != nil {
 		return err
 	}

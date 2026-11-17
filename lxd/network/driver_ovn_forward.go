@@ -14,6 +14,7 @@ import (
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
+	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/request"
@@ -540,6 +541,26 @@ func (n *ovn) forwardUpdateReconciled(client *openvswitch.OVN, forwardID int64, 
 	}
 
 	return nil
+}
+
+// InstanceDevicePortValidateUseByForward rejects removing a NIC targeted by a network forward.
+func (n *ovn) InstanceDevicePortValidateUseByForward(deviceInstance instance.Instance, deviceName string) error {
+	if deviceInstance.IsSnapshot() {
+		return nil
+	}
+
+	return n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		listenAddresses, err := tx.GetInstanceNetworkForwardListenAddresses(ctx, deviceInstance.ID(), deviceName)
+		if err != nil {
+			return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+		}
+
+		if len(listenAddresses) > 0 {
+			return api.StatusErrorf(http.StatusBadRequest, "Instance %q device %q is targeted by network forward %q", deviceInstance.Name(), deviceName, listenAddresses[0])
+		}
+
+		return nil
+	})
 }
 
 // ForwardCreate creates a network forward.

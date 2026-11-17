@@ -215,6 +215,24 @@ WHERE network_forward_id = ?
 	return instanceID, nil
 }
 
+// GetInstanceNetworkForwardListenAddresses returns listen addresses of forwards targeting an instance.
+// An empty deviceName matches all of the instance's devices.
+func (c *ClusterTx) GetInstanceNetworkForwardListenAddresses(ctx context.Context, instanceID int, deviceName string) ([]string, error) {
+	q := `
+SELECT networks_forwards.listen_address
+FROM networks_forwards
+JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+WHERE networks_forwards_instances.instance_id = ?
+`
+	args := []any{instanceID}
+	if deviceName != "" {
+		q += ` AND networks_forwards_instances.device_name = ?`
+		args = append(args, deviceName)
+	}
+
+	return query.SelectStrings(ctx, c.tx, q, args...)
+}
+
 // GetNetworkForward returns the Network Forward ID and info for the given network ID and listen address.
 // If memberSpecific is true, then the search is restricted to forwards that belong to this member or belong to
 // all members.

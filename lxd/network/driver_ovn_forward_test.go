@@ -18,6 +18,7 @@ import (
 	clusterConfig "github.com/canonical/lxd/lxd/cluster/config"
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
+	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/state"
@@ -54,6 +55,96 @@ func TestForwardValidateInstanceConfig(t *testing.T) {
 				require.ErrorContains(t, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+type forwardRemovalInstance struct {
+	instance.Instance
+	id       int
+	snapshot bool
+}
+
+func (i forwardRemovalInstance) ID() int {
+	return i.id
+}
+
+func (i forwardRemovalInstance) Name() string {
+	return "c1"
+}
+
+func (i forwardRemovalInstance) IsSnapshot() bool {
+	return i.snapshot
+}
+
+func TestInstanceDevicePortValidateUseByForward(t *testing.T) {
+	cluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	var networkID, forwardID int64
+	var instanceID int
+	err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		networkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn0", "", db.NetworkTypeOVN, nil)
+		if err != nil {
+			return err
+		}
+
+		err = tx.Tx().QueryRowContext(ctx, `
+INSERT INTO instances (node_id, name, architecture, type, project_id, description)
+VALUES (1, 'c1', 1, 0, 1, '') RETURNING id
+`).Scan(&instanceID)
+		if err != nil {
+			return err
+		}
+
+		forwardID, err = tx.CreateNetworkForward(ctx, networkID, false, &api.NetworkForwardsPost{
+			ListenAddress: "192.0.2.10",
+			NetworkForwardPut: api.NetworkForwardPut{
+				Config: map[string]string{"target_instance": "c1", "target_device": "eth0"},
+			},
+		})
+		return err
+	})
+	require.NoError(t, err)
+
+	n := ovn{common: common{id: networkID, state: &state.State{DB: &db.DB{Cluster: cluster}}}}
+	for _, tt := range []struct {
+		name     string
+		id       int
+		device   string
+		snapshot bool
+		reject   bool
+	}{
+		{name: "target NIC", id: instanceID, device: "eth0", reject: true},
+		{name: "another NIC", id: instanceID, device: "eth1"},
+		{name: "NIC with common prefix", id: instanceID, device: "eth0.100"},
+		{name: "same name different instance", id: instanceID + 1, device: "eth0"},
+		{name: "snapshot ID can match instance ID", id: instanceID, device: "eth0", snapshot: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inst := forwardRemovalInstance{id: tt.id, snapshot: tt.snapshot}
+			err := n.InstanceDevicePortValidateUseByForward(inst, tt.device)
+			if tt.reject {
+				require.True(t, api.StatusErrorCheck(err, http.StatusBadRequest), "Unexpected error: %v", err)
+				require.ErrorContains(t, err, `device "eth0"`)
+				require.ErrorContains(t, err, "192.0.2.10")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+
+	for _, deleteForward := range []bool{false, true} {
+		err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			if deleteForward {
+				return tx.DeleteNetworkForward(ctx, networkID, forwardID)
+			}
+
+			return tx.UpdateNetworkForward(ctx, networkID, forwardID, api.NetworkForwardPut{Config: map[string]string{"target_address": "10.0.0.2"}})
+		})
+		require.NoError(t, err)
+		require.NoError(t, n.InstanceDevicePortValidateUseByForward(forwardRemovalInstance{id: instanceID}, "eth0"))
 	}
 }
 

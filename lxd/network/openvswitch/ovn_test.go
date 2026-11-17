@@ -110,6 +110,57 @@ esac
 	}
 }
 
+func TestLogicalSwitchPortCleanupDeletesForwardNATByExternalIP(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "args")
+	script := `#!/bin/sh
+printf '%s\n' "$@" >> "$OVN_TEST_LOG"
+printf '%s\n' '---' >> "$OVN_TEST_LOG"
+case " $* " in
+	*" find acl "*) ;;
+	*" lr-nat-del "*)
+		if [ "$OVN_TEST_FAIL" = 1 ]; then echo 'NAT deletion failed' >&2; exit 1; fi
+esac
+`
+	err := os.WriteFile(filepath.Join(dir, "ovn-nbctl"), []byte(script), 0o755)
+	require.NoError(t, err)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OVN_TEST_LOG", logPath)
+
+	externalIPs := []net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")}
+	ovn := &OVN{nbDBAddr: "tcp:127.0.0.1:6641"}
+	err = ovn.LogicalSwitchPortCleanup("port1", "switch1", "group1", "", "router1", externalIPs)
+	require.NoError(t, err)
+
+	log, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	commands := strings.Split(string(log), "---\n")
+	require.Empty(t, commands[len(commands)-1])
+	require.Len(t, commands, 3)
+	transaction := commands[1]
+	require.Contains(t, transaction, "\nlr-nat-del\nrouter1\ndnat_and_snat\n192.0.2.10\n")
+	require.Contains(t, transaction, "\nlr-nat-del\nrouter1\ndnat_and_snat\n2001:db8::10\n")
+	require.Contains(t, transaction, "\n--if-exists\nlsp-del\nport1\n")
+	require.NotContains(t, transaction, "198.51.100.10")
+	require.Equal(t, 1, strings.Count(string(log), "\nlsp-del\n"))
+
+	t.Run("NAT failure is returned with port deletion in same transaction", func(t *testing.T) {
+		t.Setenv("OVN_TEST_FAIL", "1")
+		require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
+		err := ovn.LogicalSwitchPortCleanup("port1", "switch1", "group1", "", "router1", externalIPs)
+		require.ErrorContains(t, err, "NAT deletion failed")
+
+		log, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		commands := strings.Split(string(log), "---\n")
+		require.Empty(t, commands[len(commands)-1])
+		transaction = commands[1]
+		require.Contains(t, transaction, "\nlr-nat-del\nrouter1\ndnat_and_snat\n192.0.2.10\n")
+		require.Contains(t, transaction, "\n--if-exists\nlsp-del\nport1\n")
+	})
+}
+
 func TestLogicalRouterDNATSNATAdd(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "args")
