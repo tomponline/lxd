@@ -1917,12 +1917,12 @@ EOF
   assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
   assert_forward_nat_lb_count 0
 
-  sub_test "Preserve forwards across ingress changes and reject overlapping external routes"
+  sub_test "Reconcile forward placement across ingress changes and reject overlapping external routes"
   lxc config device set nat-c2 eth0 ipv4.routes.external=192.0.2.50/32 ipv6.routes.external=2001:db8:1::50/128
   for mode in routed l2proxy; do
     anycast=false
-    expected_port="${port2}"
-    expected_mac="${mac2}"
+    expected_port="${port}"
+    expected_mac="${mac}"
     if [ "${mode}" = "routed" ]; then
       anycast=true
       expected_port=""
@@ -1930,14 +1930,17 @@ EOF
     fi
 
     lxc network set "${uplink}" ovn.ingress_mode="${mode}" ipv4.routes.anycast="${anycast}" ipv6.routes.anycast="${anycast}"
-    ovn-nbctl --format=json --columns=type,logical_ip find nat "external_ip=\"${listen4}\"" |
-      jq --exit-status --arg ip "${address4}" '.data == [["dnat_and_snat", $ip]]'
-    ovn-nbctl --format=json --columns=type,logical_ip find nat "external_ip=\"${listen6}\"" |
-      jq --exit-status --arg ip "${address6}" '.data == [["dnat_and_snat", $ip]]'
+    assert_forward_nat "${listen4}" "${address4}" "${expected_port}" "${expected_mac}"
+    assert_forward_nat "${listen6}" "${address6}" "${expected_port}" "${expected_mac}"
     expect_forward_nat_failure "External route \"${listen4}/32\" overlaps with an instance-targeted network forward" \
       lxc config device set nat-c2 eth0 "ipv4.routes.external=${listen4}/32"
     expect_forward_nat_failure "External route \"${listen6}/128\" overlaps with an instance-targeted network forward" \
       lxc config device set nat-c2 eth0 "ipv6.routes.external=${listen6}/128"
+
+    if [ "${mode}" = "l2proxy" ]; then
+      expected_port="${port2}"
+      expected_mac="${mac2}"
+    fi
 
     lxc network forward create "${network}" 192.0.2.20 target_instance=nat-c2 target_device=eth0
     lxc network forward create "${network}" 2001:db8:1::20 target_instance=nat-c2 target_device=eth0

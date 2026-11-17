@@ -5126,6 +5126,8 @@ func (n *ovn) handleDependencyChange(uplinkName string, uplinkConfig map[string]
 				return fmt.Errorf("Failed deleting instance NIC ingress mode l2proxy rules: %w", err)
 			}
 		}
+
+		return n.forwardNATUpdateForLocalInstances()
 	}
 
 	return nil
