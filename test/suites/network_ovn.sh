@@ -1841,6 +1841,26 @@ EOF
   lxc network forward set "${network}" "${listen4}" description="NAT forward" --property
   assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
 
+  sub_test "Reapply NAT forwards after running and stopped NIC IP changes and instance start"
+  lxc profile device set "${profile}" eth0 ipv4.address=10.42.0.12 ipv6.address=fd42:4242:4242:1515::12
+  assert_forward_nat "${listen4}" 10.42.0.12 "${port}" "${mac}"
+  assert_forward_nat "${listen6}" fd42:4242:4242:1515::12 "${port}" "${mac}"
+  [ "$(ovn-nbctl --format=csv --no-headings --data=bare --columns=_uuid find nat "external_ip=\"${listen4}\"")" = "${nat_uuid}" ]
+  lxc stop nat-c1 --force
+  lxc profile device set "${profile}" eth0 ipv4.address=10.42.0.13 ipv6.address=fd42:4242:4242:1515::13
+  assert_forward_nat "${listen4}" 10.42.0.13 "${port}" "${mac}"
+  assert_forward_nat "${listen6}" fd42:4242:4242:1515::13 "${port}" "${mac}"
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen4}"
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen6}"
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat_absent "${listen6}"
+  lxc start nat-c1
+  assert_forward_nat "${listen4}" 10.42.0.13 "${port}" "${mac}"
+  assert_forward_nat "${listen6}" fd42:4242:4242:1515::13 "${port}" "${mac}"
+  lxc profile device set "${profile}" eth0 "ipv4.address=${address4}" "ipv6.address=${address6}"
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+
   expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv4' \
     lxc network forward create "${network}" 192.0.2.11 target_instance=nat-c1 target_device=eth0
   expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv6' \

@@ -43,7 +43,7 @@ type ovnNet interface {
 	InstanceDevicePortValidateUseByLoadBalancer(deviceInstance instance.Instance) error
 	InstanceDevicePortAdd(opts *network.OVNInstanceNICSetupOpts, securityACLsRemove []string) (openvswitch.OVNSwitchPort, error)
 	InstanceDevicePortStart(deviceInstance instance.Instance) error
-	InstanceDevicePortRemove(instanceID int, opts *network.OVNInstanceNICSetupOpts) error
+	InstanceDevicePortRemove(instanceID int, opts *network.OVNInstanceNICSetupOpts, removeForwardNAT bool) error
 	InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]net.IP, error)
 }
 
@@ -903,7 +903,8 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 
 		// Remove the port only when IP addresses have changed.
 		if ipv4Changed || ipv6Changed {
-			err = d.network.InstanceDevicePortRemove(d.inst.ID(), nicSetupOpts)
+			// Port start updates the existing forward NAT rules with the new IPs.
+			err = d.network.InstanceDevicePortRemove(d.inst.ID(), nicSetupOpts, false)
 			if err != nil {
 				return fmt.Errorf("Failed removing old instance device port config: %w", err)
 			}
@@ -1177,7 +1178,7 @@ func (d *nicOVN) Remove() error {
 		DNSName:      d.inst.Name(),
 	}
 
-	err := d.network.InstanceDevicePortRemove(d.inst.ID(), nicSetupOpts)
+	err := d.network.InstanceDevicePortRemove(d.inst.ID(), nicSetupOpts, true)
 	if err != nil {
 		return fmt.Errorf("Failed removing instance device port: %w", err)
 	}

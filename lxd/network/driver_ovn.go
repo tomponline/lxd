@@ -4560,6 +4560,11 @@ func (n *ovn) InstanceDevicePortStart(deviceInstance instance.Instance) error {
 		return fmt.Errorf("Failed updating load balancer for instance: %w", err)
 	}
 
+	err = n.forwardNATUpdateForInstance(deviceInstance.ID())
+	if err != nil {
+		return fmt.Errorf("Failed updating NAT forwards for instance: %w", err)
+	}
+
 	return nil
 }
 
@@ -4624,7 +4629,8 @@ func (n *ovn) InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]n
 // InstanceDevicePortRemove unregisters the NIC device in the OVN database by removing the DNS entry that should
 // have been created during InstanceDevicePortAdd(). If the DNS record exists at remove time then this indicates
 // the NIC device was successfully added and this function also clears any DHCP reservations for the NIC's IPs.
-func (n *ovn) InstanceDevicePortRemove(instanceID int, opts *OVNInstanceNICSetupOpts) error {
+// For permanent removals, removeForwardNAT also removes instance-targeted NAT rules with the switch port.
+func (n *ovn) InstanceDevicePortRemove(instanceID int, opts *OVNInstanceNICSetupOpts, removeForwardNAT bool) error {
 	instancePortName := n.getInstanceDevicePortName(opts.InstanceUUID, opts.DeviceName)
 
 	client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
@@ -4665,9 +4671,11 @@ func (n *ovn) InstanceDevicePortRemove(instanceID int, opts *OVNInstanceNICSetup
 			return fmt.Errorf("Failed loading uplink network %q: %w", n.config["network"], err)
 		}
 
-		forwardListenAddresses, err = tx.GetInstanceNetworkForwardListenAddresses(ctx, instanceID, opts.DeviceName)
-		if err != nil {
-			return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+		if removeForwardNAT {
+			forwardListenAddresses, err = tx.GetInstanceNetworkForwardListenAddresses(ctx, instanceID, opts.DeviceName)
+			if err != nil {
+				return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+			}
 		}
 
 		return nil

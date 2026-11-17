@@ -223,6 +223,38 @@ func networkForwardTargetInstance(ctx context.Context, tx *db.ClusterTx, forward
 	return &instances[0], nil
 }
 
+// forwardNATUpdateForInstance reapplies this network's forwards targeting the instance.
+func (n *ovn) forwardNATUpdateForInstance(instanceID int) error {
+	var listenAddresses []string
+	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		listenAddresses, err = query.SelectStrings(ctx, tx.Tx(), `
+SELECT networks_forwards.listen_address
+FROM networks_forwards
+JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+WHERE networks_forwards.network_id = ? AND networks_forwards_instances.instance_id = ?
+`, n.ID(), instanceID)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+	}
+
+	for _, listenAddress := range listenAddresses {
+		listenIP := net.ParseIP(listenAddress)
+		if listenIP == nil {
+			return fmt.Errorf("Invalid forward listen address %q", listenAddress)
+		}
+
+		err = n.forwardNATApply(listenIP)
+		if err != nil {
+			return fmt.Errorf("Failed updating network forward %q: %w", listenAddress, err)
+		}
+	}
+
+	return nil
+}
+
 // forwardNATDesired returns the NAT rule required by the current database and OVN state.
 func (n *ovn) forwardNATDesired(client *openvswitch.OVN, listenAddress net.IP) (forwardNATState, error) {
 	var forward *api.NetworkForward

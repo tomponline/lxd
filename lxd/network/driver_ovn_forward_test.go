@@ -786,6 +786,77 @@ func TestForwardNATApply(t *testing.T) {
 		logger: logger.Log,
 	}}
 
+	t.Run("NIC start reconciles instance forwards", func(t *testing.T) {
+		var instanceID int
+		err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return tx.Tx().QueryRowContext(ctx, `SELECT id FROM instances WHERE name = 'c1'`).Scan(&instanceID)
+		})
+		require.NoError(t, err)
+
+		for _, tt := range []struct {
+			name         string
+			addresses    string
+			otherNetwork bool
+			otherTarget  bool
+			fail         bool
+			want         []string
+		}{
+			{
+				name:      "new dual-stack addresses",
+				addresses: "10.0.0.3 fd42::3",
+				want:      []string{"dnat_and_snat\n192.0.2.10\n10.0.0.3\n", "dnat_and_snat\n2001:db8::10\nfd42::3\n"},
+			},
+			{
+				name: "no addresses removes stale rule",
+				want: []string{"lr-nat-del\n" + string(n.getRouterName()) + "\ndnat_and_snat\n192.0.2.10"},
+			},
+			{name: "another network", addresses: "10.0.0.3 fd42::3", otherNetwork: true},
+			{name: "another instance", addresses: "10.0.0.3 fd42::3", otherTarget: true},
+			{name: "OVN failure", addresses: "10.0.0.3 fd42::3", fail: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				clearNATState(t)
+				t.Setenv("OVN_TEST_PORT_ADDRESSES", tt.addresses)
+				t.Setenv("OVN_TEST_ROUTER_NAT", "[]")
+				t.Setenv("OVN_TEST_NAT_ROWS", "")
+				t.Setenv("OVN_TEST_FAIL_ADD", "")
+				if tt.fail {
+					t.Setenv("OVN_TEST_FAIL_ADD", "1")
+				}
+
+				err := os.WriteFile(logPath, nil, 0o600)
+				require.NoError(t, err)
+				network := n
+				if tt.otherNetwork {
+					network.id++
+				}
+
+				targetID := instanceID
+				if tt.otherTarget {
+					targetID++
+				}
+
+				err = network.InstanceDevicePortStart(forwardRemovalInstance{id: targetID})
+				if tt.fail {
+					require.ErrorContains(t, err, "Failed updating NAT forwards for instance")
+					require.ErrorContains(t, err, "injected NAT error")
+					return
+				}
+
+				require.NoError(t, err)
+				log, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				for _, want := range tt.want {
+					require.Contains(t, string(log), want)
+				}
+
+				if tt.otherNetwork || tt.otherTarget {
+					require.Empty(t, log)
+				}
+			})
+		}
+	})
+
 	tests := []struct {
 		name      string
 		address   string
