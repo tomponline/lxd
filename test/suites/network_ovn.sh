@@ -1861,6 +1861,18 @@ EOF
   assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
   assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
 
+  sub_test "Reapply NAT forwards for stopped instances after network start"
+  lxc stop nat-c1 --force
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen4}"
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen6}"
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat_absent "${listen6}"
+  shutdown_lxd "${LXD_DIR}"
+  respawn_lxd "${LXD_DIR}" true
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+  lxc start nat-c1
+
   expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv4' \
     lxc network forward create "${network}" 192.0.2.11 target_instance=nat-c1 target_device=eth0
   expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv6' \
@@ -1892,6 +1904,15 @@ EOF
     jq --exit-status --arg listen "${listen4}" --arg target "${address4}" '.data[0][0] == ["map", [[$listen, $target]]]'
   ovn-nbctl get logical_router "${router}" load_balancer | grep -wF "${lb_uuid}"
   ovn-nbctl get logical_switch "lxd-net${network_id}-ls-int" load_balancer | grep -wF "${lb_uuid}"
+
+  sub_test "Remove stale NAT rules for LB-mode forwards on network start"
+  ovn-nbctl lr-nat-add "${router}" dnat_and_snat "${listen4}" "${address4}"
+  shutdown_lxd "${LXD_DIR}"
+  respawn_lxd "${LXD_DIR}" true
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+  ovn-nbctl get logical_router "${router}" load_balancer | grep -wF "${lb_uuid}"
+
   lxc network forward set "${network}" "${listen4}" target_address= target_instance=nat-c1 target_device=eth0
   assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
   assert_forward_nat_lb_count 0

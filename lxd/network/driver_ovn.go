@@ -3362,6 +3362,16 @@ func (n *ovn) Start() error {
 		}
 	}
 
+	err = n.forwardNATCleanupLoadBalancers()
+	if err != nil {
+		return err
+	}
+
+	err = n.forwardNATUpdateForLocalInstances()
+	if err != nil {
+		return err
+	}
+
 	revert.Success()
 
 	// Ensure network is marked as available now its started.
@@ -3417,7 +3427,12 @@ func (n *ovn) Evacuate() error {
 		return fmt.Errorf("Failed determining the BGP owner for network evacuation: %w", err)
 	}
 
-	return n.bgpClear(n.config, bgpOwner)
+	err = n.bgpClear(n.config, bgpOwner)
+	if err != nil {
+		return err
+	}
+
+	return n.forwardNATUpdateForLocalInstances()
 }
 
 // Restore the network by setting up the chassis and BGP.
@@ -3448,7 +3463,12 @@ func (n *ovn) Restore() error {
 		return fmt.Errorf("Failed determining the BGP owner for network restore: %w", err)
 	}
 
-	return n.bgpSetup(nil, bgpOwner, n.Info().LoadBalancers)
+	err = n.bgpSetup(nil, bgpOwner, n.Info().LoadBalancers)
+	if err != nil {
+		return err
+	}
+
+	return n.forwardNATUpdateForLocalInstances()
 }
 
 // instanceNICGetRoutes returns list of routes defined in nicConfig.
