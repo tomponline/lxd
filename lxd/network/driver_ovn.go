@@ -3941,6 +3941,34 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.I
 		return err
 	}
 
+	var forwardIPs []net.IP
+	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return query.Scan(ctx, tx.Tx(), `
+SELECT networks_forwards.listen_address
+FROM networks_forwards
+JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+JOIN networks_config ON networks_config.network_id = networks_forwards.network_id
+WHERE networks_config.key = 'network' AND networks_config.value = ?
+`, func(scan func(dest ...any) error) error {
+			var listenAddress string
+			err := scan(&listenAddress)
+			if err != nil {
+				return err
+			}
+
+			ip := net.ParseIP(listenAddress)
+			if ip == nil {
+				return fmt.Errorf("Invalid network forward listen address %q", listenAddress)
+			}
+
+			forwardIPs = append(forwardIPs, ip)
+			return nil
+		}, n.config["network"])
+	})
+	if err != nil {
+		return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+	}
+
 	// Get project restricted routes.
 	projectRestrictedSubnets, err := n.projectRestrictedSubnets(p, n.config["network"])
 	if err != nil {
@@ -3957,6 +3985,10 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.I
 		err = n.validateExternalSubnet(uplinkRoutes, projectRestrictedSubnets, portExternalRoute)
 		if err != nil {
 			return err
+		}
+
+		if slices.ContainsFunc(forwardIPs, portExternalRoute.Contains) {
+			return fmt.Errorf("External route %q overlaps with an instance-targeted network forward", portExternalRoute.String())
 		}
 
 		// Relax overlap checks if the external route's protocol has anycast mode enabled on the uplink.

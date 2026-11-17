@@ -57,6 +57,118 @@ func TestForwardValidateInstanceConfig(t *testing.T) {
 	}
 }
 
+func TestOVNExternalRoutesWithNATForwards(t *testing.T) {
+	cluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	networkIDs := map[string]int64{}
+	err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		_, err := tx.CreateNetwork(ctx, api.ProjectDefaultName, "uplink", "", db.NetworkTypeBridge, nil)
+		if err != nil {
+			return err
+		}
+
+		for _, name := range []string{"ovn0", "ovn1", "ovn2"} {
+			uplink := "uplink"
+			if name == "ovn2" {
+				uplink = "other-uplink"
+			}
+
+			networkIDs[name], err = tx.CreateNetwork(ctx, api.ProjectDefaultName, name, "", db.NetworkTypeOVN, map[string]string{"network": uplink})
+			if err != nil {
+				return err
+			}
+		}
+
+		_, err = tx.Tx().ExecContext(ctx, `INSERT INTO instances (node_id, name, architecture, type, project_id, description) VALUES (1, 'c1', 1, 0, 1, '')`)
+		return err
+	})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name           string
+		address        string
+		route          string
+		ingress        string
+		anycast        bool
+		lb             bool
+		forwardNetwork string
+		wantErr        string
+	}{
+		{name: "default ingress IPv4", address: "192.0.2.10", route: "192.0.2.10/32", wantErr: "overlaps with an instance-targeted network forward"},
+		{name: "l2proxy IPv4 subnet", address: "192.0.2.10", route: "192.0.2.0/26", ingress: "l2proxy", wantErr: "overlaps with an instance-targeted network forward"},
+		{name: "l2proxy IPv6 subnet", address: "2001:db8::10", route: "2001:db8::/122", ingress: "l2proxy", wantErr: "overlaps with an instance-targeted network forward"},
+		{name: "routed IPv4", address: "192.0.2.10", route: "192.0.2.10/32", ingress: "routed", wantErr: "overlaps with an instance-targeted network forward"},
+		{name: "anycast IPv4", address: "192.0.2.10", route: "192.0.2.0/24", ingress: "routed", anycast: true, wantErr: "overlaps with an instance-targeted network forward"},
+		{name: "anycast IPv6", address: "2001:db8::10", route: "2001:db8::/64", ingress: "routed", anycast: true, wantErr: "overlaps with an instance-targeted network forward"},
+		{name: "anycast shared uplink", address: "192.0.2.10", route: "192.0.2.0/24", ingress: "routed", anycast: true, forwardNetwork: "ovn1", wantErr: "overlaps with an instance-targeted network forward"},
+		{name: "anycast different uplink", address: "192.0.2.10", route: "192.0.2.0/24", ingress: "routed", anycast: true, forwardNetwork: "ovn2"},
+		{name: "adjacent IPv4 subnet", address: "192.0.2.63", route: "192.0.2.64/26", ingress: "l2proxy"},
+		{name: "adjacent IPv6 subnet", address: "2001:db8::3f", route: "2001:db8::40/122", ingress: "l2proxy"},
+		{name: "other address family", address: "192.0.2.10", route: "2001:db8::/122", ingress: "l2proxy"},
+		{name: "anycast LB overlap remains allowed", address: "192.0.2.10", route: "192.0.2.0/24", ingress: "routed", anycast: true, lb: true},
+		{name: "l2proxy LB overlap remains rejected", address: "192.0.2.10", route: "192.0.2.0/26", ingress: "l2proxy", lb: true, wantErr: "overlaps with another network or NIC"},
+		{name: "no forwards", route: "192.0.2.0/26", ingress: "l2proxy"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				uplinkConfig := map[string]string{
+					"ipv4.routes": "192.0.2.0/24", "ipv6.routes": "2001:db8::/64",
+					"ovn.ingress_mode": tt.ingress,
+				}
+
+				if tt.anycast {
+					uplinkConfig["ipv4.routes.anycast"] = "true"
+					uplinkConfig["ipv6.routes.anycast"] = "true"
+				}
+
+				err := tx.UpdateNetwork(ctx, api.ProjectDefaultName, "uplink", "", uplinkConfig)
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.Tx().ExecContext(ctx, `DELETE FROM networks_forwards`)
+				if err != nil || tt.address == "" {
+					return err
+				}
+
+				config := map[string]string{"target_instance": "c1", "target_device": "eth0"}
+				if tt.lb {
+					config = map[string]string{"target_address": "10.0.0.2"}
+				}
+
+				forwardNetwork := tt.forwardNetwork
+				if forwardNetwork == "" {
+					forwardNetwork = "ovn0"
+				}
+
+				_, err = tx.CreateNetworkForward(ctx, networkIDs[forwardNetwork], false, &api.NetworkForwardsPost{
+					ListenAddress: tt.address, NetworkForwardPut: api.NetworkForwardPut{Config: config},
+				})
+				return err
+			})
+			require.NoError(t, err)
+
+			n := ovn{common: common{
+				id: networkIDs["ovn0"], name: "ovn0", project: api.ProjectDefaultName,
+				config: map[string]string{"network": "uplink"},
+				state:  &state.State{DB: &db.DB{Cluster: cluster}},
+			}}
+			routes, err := SubnetParseAppend(nil, tt.route)
+			require.NoError(t, err)
+			err = n.InstanceDevicePortValidateExternalRoutes(nil, "eth0", routes)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestOVNUpdateNATWithForwards(t *testing.T) {
 	cluster, cleanup := db.NewTestCluster(t)
 	defer cleanup()
