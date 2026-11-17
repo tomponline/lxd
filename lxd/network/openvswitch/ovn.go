@@ -482,9 +482,8 @@ func (o *OVN) LogicalRouterSNATDeleteAll(routerName OVNRouter) error {
 	return nil
 }
 
-// logicalRouterDNATSNATUUIDs returns the UUIDs of a router's DNAT_AND_SNAT rules by external IP.
-func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]string, error) {
-	natUUIDs := make(map[string][]string)
+// logicalRouterNATUUIDs returns the UUIDs of a router's NAT rules.
+func (o *OVN) logicalRouterNATUUIDs(routerName OVNRouter) ([]string, error) {
 	output, err := o.nbctl("--data=bare", "get", "logical_router", string(routerName), "nat")
 	if err != nil {
 		return nil, err
@@ -502,7 +501,7 @@ func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]str
 	}
 
 	if strings.TrimSpace(output) == "" {
-		return natUUIDs, nil
+		return nil, nil
 	}
 
 	uuids := strings.Split(output, ",")
@@ -514,11 +513,22 @@ func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]str
 		}
 	}
 
+	return uuids, nil
+}
+
+// logicalRouterDNATSNATUUIDs returns the UUIDs of a router's DNAT_AND_SNAT rules by external IP.
+func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]string, error) {
+	natUUIDs := make(map[string][]string)
+	uuids, err := o.logicalRouterNATUUIDs(routerName)
+	if err != nil {
+		return nil, err
+	}
+
 	const batchSize = 512
 	for start := 0; start < len(uuids); start += batchSize {
 		batch := uuids[start:min(start+batchSize, len(uuids))]
 		args := []string{"--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,type,external_ip", "list", "nat"}
-		output, err = o.nbctl(append(args, batch...)...)
+		output, err := o.nbctl(append(args, batch...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -656,6 +666,7 @@ func (o *OVN) LogicalRouterDNATSNATDelete(routerName OVNRouter, extIPs ...net.IP
 
 	return nil
 }
+
 
 // LogicalRouterRouteAdd adds a static route to the logical router.
 func (o *OVN) LogicalRouterRouteAdd(routerName OVNRouter, mayExist bool, routes ...OVNRouterRoute) error {
