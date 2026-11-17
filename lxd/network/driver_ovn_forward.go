@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
+	"slices"
 
 	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/cluster"
@@ -18,6 +20,7 @@ import (
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 )
 
@@ -173,6 +176,372 @@ WHERE networks_forwards_instances.instance_id = ? AND networks_forwards_instance
 	}, inst.ID, deviceName, forwardID)
 }
 
+// natDistributed reports whether a forward can use distributed NAT on the instance's member.
+func natDistributed(uplinkConfig map[string]string, members []db.NodeInfo, member db.NodeInfo) bool {
+	if !slices.Contains([]string{"", "l2proxy"}, uplinkConfig["ovn.ingress_mode"]) || member.State == db.ClusterMemberStateEvacuated {
+		return false
+	}
+
+	for _, m := range members {
+		if slices.Contains(m.Roles, db.ClusterRoleOVNChassis) {
+			return slices.Contains(member.Roles, db.ClusterRoleOVNChassis)
+		}
+	}
+
+	return true
+}
+
+type forwardNATState struct {
+	nat       *openvswitch.OVNRouterNAT
+	instance  string
+	device    string
+	member    string
+	placement string
+}
+
+func networkForwardTargetInstance(ctx context.Context, tx *db.ClusterTx, forwardID int64, projectName string) (*dbCluster.Instance, error) {
+	instanceID, err := tx.GetNetworkForwardTargetInstanceID(ctx, forwardID)
+	if err != nil {
+		return nil, err
+	}
+
+	instances, err := dbCluster.GetInstances(ctx, tx.Tx(), dbCluster.InstanceFilter{ID: &instanceID})
+	if err != nil {
+		return nil, fmt.Errorf("Failed loading target instance by ID: %w", err)
+	}
+
+	if len(instances) != 1 {
+		return nil, fmt.Errorf("Expected one target instance with ID %d, got %d", instanceID, len(instances))
+	}
+
+	if instances[0].Project != projectName {
+		return nil, fmt.Errorf("Target instance ID %d belongs to project %q instead of %q", instanceID, instances[0].Project, projectName)
+	}
+
+	return &instances[0], nil
+}
+
+// forwardNATDesired returns the NAT rule required by the current database and OVN state.
+func (n *ovn) forwardNATDesired(client *openvswitch.OVN, listenAddress net.IP) (forwardNATState, error) {
+	var forward *api.NetworkForward
+	var forwardID int64
+	var instance db.InstanceArgs
+	var members []db.NodeInfo
+	var member db.NodeInfo
+	var uplink *api.Network
+
+	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		forwardID, forward, err = tx.GetNetworkForward(ctx, n.ID(), false, listenAddress.String())
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if forward.Config["target_instance"] == "" {
+			return nil
+		}
+
+		inst, err := networkForwardTargetInstance(ctx, tx, forwardID, n.project)
+		if err != nil {
+			return fmt.Errorf("Failed loading target instance: %w", err)
+		}
+
+		instances, err := tx.InstancesToInstanceArgs(ctx, true, *inst)
+		if err != nil {
+			return fmt.Errorf("Failed loading target instance devices: %w", err)
+		}
+
+		var found bool
+		instance, found = instances[inst.ID]
+		if !found {
+			return fmt.Errorf("Failed loading target instance %q", inst.Name)
+		}
+
+		members, err = tx.GetNodes(ctx)
+		if err != nil {
+			return fmt.Errorf("Failed getting cluster members: %w", err)
+		}
+
+		found = false
+		for _, m := range members {
+			if m.Name == instance.Node {
+				member = m
+				found = true
+				break
+			}
+		}
+
+		if !found {
+			return fmt.Errorf("Instance member %q not found", instance.Node)
+		}
+
+		_, uplink, _, err = tx.GetNetworkInAnyState(ctx, api.ProjectDefaultName, n.config["network"])
+		if err != nil {
+			return fmt.Errorf("Failed loading uplink network %q: %w", n.config["network"], err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return forwardNATState{}, err
+	}
+
+	if forward == nil || forward.Config["target_instance"] == "" {
+		return forwardNATState{}, nil
+	}
+
+	instanceUUID := instance.Config["volatile.uuid"]
+	if instanceUUID == "" {
+		return forwardNATState{}, fmt.Errorf("Instance %q is missing volatile.uuid", instance.Name)
+	}
+
+	deviceName := forward.Config["target_device"]
+	portName := n.getInstanceDevicePortName(instanceUUID, deviceName)
+	addresses, err := client.LogicalSwitchPortIPs(portName)
+	if err != nil {
+		return forwardNATState{}, fmt.Errorf("Failed getting OVN switch port IPs: %w", err)
+	}
+
+	var logicalIP net.IP
+	for _, address := range addresses {
+		if (address.To4() != nil) == (listenAddress.To4() != nil) {
+			logicalIP = address
+			break
+		}
+	}
+
+	if logicalIP == nil {
+		return forwardNATState{}, nil
+	}
+
+	nat := openvswitch.OVNRouterNAT{ExternalIP: listenAddress, LogicalIP: logicalIP}
+	placement := "centralized"
+	if natDistributed(uplink.Config, members, member) {
+		devices := instancetype.ExpandInstanceDevices(instance.Devices, instance.Profiles)
+		device, found := devices[deviceName]
+		if !found || device["type"] != "nic" || !NICUsesNetwork(device, &api.Network{Name: n.name}) {
+			return forwardNATState{}, fmt.Errorf("Device %q is not a NIC connected to network %q", deviceName, n.name)
+		}
+
+		mac := device["hwaddr"]
+		if mac == "" {
+			mac = instance.Config["volatile."+deviceName+".hwaddr"]
+		}
+
+		nat.ExternalMAC, err = net.ParseMAC(mac)
+		if err != nil {
+			return forwardNATState{}, fmt.Errorf("Failed parsing MAC address for instance %q device %q: %w", instance.Name, deviceName, err)
+		}
+
+		nat.LogicalPort = portName
+		placement = "distributed"
+	}
+
+	return forwardNATState{nat: &nat, instance: instance.Name, device: deviceName, member: member.Name, placement: placement}, nil
+}
+
+// forwardNATApply applies or removes the NAT rule using the current database state.
+func (n *ovn) forwardNATApply(listenAddress net.IP) error {
+	client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
+	if err != nil {
+		return fmt.Errorf("Failed getting OVN client: %w", err)
+	}
+
+	desired, err := n.forwardNATDesired(client, listenAddress)
+	if err != nil {
+		return err
+	}
+
+	const maxAttempts = 10
+	for range maxAttempts {
+		if desired.nat == nil {
+			err = client.LogicalRouterDNATSNATDelete(n.getRouterName(), listenAddress)
+		} else {
+			err = client.LogicalRouterDNATSNATAdd(n.getRouterName(), *desired.nat, true)
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed applying OVN NAT rule: %w", err)
+		}
+
+		current, err := n.forwardNATDesired(client, listenAddress)
+		if err != nil {
+			return err
+		}
+
+		if reflect.DeepEqual(desired.nat, current.nat) {
+			if current.nat != nil {
+				n.logger.Info("Applied instance-targeted network forward", logger.Ctx{
+					"listen_address": listenAddress.String(),
+					"instance":       current.instance,
+					"device":         current.device,
+					"member":         current.member,
+					"placement":      current.placement,
+				})
+			}
+
+			return nil
+		}
+
+		desired = current
+	}
+
+	return fmt.Errorf("Failed applying OVN NAT rule for %q: Forward state keeps changing", listenAddress)
+}
+
+// forwardReconcile applies the current forward mode and removes the other mode's OVN objects.
+func (n *ovn) forwardReconcile(client *openvswitch.OVN, listenAddress net.IP) error {
+	loadForward := func() (int64, *api.NetworkForward, error) {
+		var id int64
+		var forward *api.NetworkForward
+		err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+			id, forward, err = tx.GetNetworkForward(ctx, n.ID(), false, listenAddress.String())
+			if api.StatusErrorCheck(err, http.StatusNotFound) {
+				return nil
+			}
+
+			return err
+		})
+		return id, forward, err
+	}
+
+	const maxAttempts = 10
+	for range maxAttempts {
+		id, forward, err := loadForward()
+		if err != nil {
+			return err
+		}
+
+		switch {
+		case forward == nil:
+			err = client.LoadBalancerDelete(n.getLoadBalancerName(listenAddress.String()))
+			if err == nil {
+				err = client.LogicalRouterDNATSNATDelete(n.getRouterName(), listenAddress)
+			}
+
+		case forward.Config["target_instance"] != "":
+			err = n.forwardNATApply(listenAddress)
+			if err == nil {
+				err = client.LoadBalancerDelete(n.getLoadBalancerName(forward.ListenAddress))
+			}
+
+		default:
+			var portMaps []*forwardPortMap
+			portMaps, err = n.common.forwardValidate(listenAddress, forward.Writable())
+			if err == nil {
+				vips := n.forwardFlattenVIPs(listenAddress, net.ParseIP(forward.Config["target_address"]), portMaps)
+				err = client.LoadBalancerApply(n.getLoadBalancerName(forward.ListenAddress), []openvswitch.OVNRouter{n.getRouterName()}, []openvswitch.OVNSwitch{n.getIntSwitchName()}, vips...)
+			}
+
+			if err == nil {
+				err = client.LogicalRouterDNATSNATDelete(n.getRouterName(), listenAddress)
+			}
+		}
+
+		if err != nil {
+			return fmt.Errorf("Failed reconciling network forward %q: %w", listenAddress, err)
+		}
+
+		currentID, currentForward, err := loadForward()
+		if err != nil {
+			return err
+		}
+
+		if id == currentID && reflect.DeepEqual(forward, currentForward) {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("Failed reconciling network forward %q: Forward state keeps changing", listenAddress)
+}
+
+func (n *ovn) forwardUpdateReconciled(client *openvswitch.OVN, forwardID int64, oldForward *api.NetworkForward, newForward *api.NetworkForward, reverter *revert.Reverter) error {
+	listenIP := net.ParseIP(newForward.ListenAddress)
+	oldNAT := oldForward.Config["target_instance"] != ""
+	newNAT := newForward.Config["target_instance"] != ""
+	var savedForward *api.NetworkForward
+
+	err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		currentID, currentForward, err := tx.GetNetworkForward(ctx, n.ID(), false, oldForward.ListenAddress)
+		if err != nil {
+			return err
+		}
+
+		if currentID != forwardID || !reflect.DeepEqual(currentForward.Etag(), oldForward.Etag()) {
+			return api.StatusErrorf(http.StatusConflict, "Network forward %q changed during update", oldForward.ListenAddress)
+		}
+
+		if newNAT {
+			err := n.forwardNATValidate(ctx, tx, listenIP, forwardID, newForward.Writable())
+			if err != nil {
+				return err
+			}
+		}
+
+		err = tx.UpdateNetworkForward(ctx, n.ID(), forwardID, newForward.Writable())
+		if err != nil {
+			return err
+		}
+
+		_, savedForward, err = tx.GetNetworkForward(ctx, n.ID(), false, newForward.ListenAddress)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	reverter.Add(func() {
+		err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			currentID, currentForward, err := tx.GetNetworkForward(ctx, n.ID(), false, oldForward.ListenAddress)
+			if err != nil {
+				return err
+			}
+
+			if currentID != forwardID || !reflect.DeepEqual(currentForward.Etag(), savedForward.Etag()) {
+				return api.StatusErrorf(http.StatusConflict, "Network forward %q changed during update", oldForward.ListenAddress)
+			}
+
+			if oldNAT {
+				err := n.forwardNATValidate(ctx, tx, listenIP, forwardID, oldForward.Writable())
+				if err != nil {
+					return err
+				}
+			}
+
+			return tx.UpdateNetworkForward(ctx, n.ID(), forwardID, oldForward.Writable())
+		})
+		if err != nil {
+			n.logger.Error("Failed reverting network forward database record", logger.Ctx{"listen_address": oldForward.ListenAddress, "err": err})
+		}
+
+		err = n.forwardReconcile(client, listenIP)
+		if err != nil {
+			n.logger.Error("Failed reverting network forward OVN state", logger.Ctx{"listen_address": oldForward.ListenAddress, "err": err})
+		}
+
+		bgpOwner, err := n.bgpOwner()
+		if err == nil {
+			err = n.forwardBGPSetupPrefixes(bgpOwner)
+		}
+
+		if err != nil {
+			n.logger.Error("Failed reverting network forward BGP prefixes", logger.Ctx{"listen_address": oldForward.ListenAddress, "err": err})
+		}
+	})
+
+	err = n.forwardReconcile(client, listenIP)
+	if err != nil {
+		return fmt.Errorf("Failed applying instance-targeted network forward update: %w", err)
+	}
+
+	return nil
+}
+
 // ForwardCreate creates a network forward.
 func (n *ovn) ForwardCreate(forward api.NetworkForwardsPost, clientType request.ClientType) (net.IP, error) {
 	revert := revert.New()
@@ -197,13 +566,9 @@ func (n *ovn) ForwardCreate(forward api.NetworkForwardsPost, clientType request.
 		// If address was automatically allocated, update the forward's listen address.
 		forward.ListenAddress = listenIPAddress.String()
 
-		portMaps, err := n.forwardValidate(listenIPAddress, forward.NetworkForwardPut, -1)
+		_, err = n.forwardValidate(listenIPAddress, forward.NetworkForwardPut, -1)
 		if err != nil {
 			return nil, err
-		}
-
-		if forward.Config["target_instance"] != "" {
-			return nil, api.StatusErrorf(http.StatusNotImplemented, "Instance-targeted forwards are not yet supported")
 		}
 
 		client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
@@ -212,11 +577,22 @@ func (n *ovn) ForwardCreate(forward api.NetworkForwardsPost, clientType request.
 		}
 
 		var forwardID int64
+		var createdForward *api.NetworkForward
 
 		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			// Create forward DB record.
-			forwardID, err = tx.CreateNetworkForward(ctx, n.ID(), memberSpecific, &forward)
+			if forward.Config["target_instance"] != "" {
+				err := n.forwardNATValidate(ctx, tx, listenIPAddress, -1, forward.NetworkForwardPut)
+				if err != nil {
+					return err
+				}
+			}
 
+			forwardID, err = tx.CreateNetworkForward(ctx, n.ID(), memberSpecific, &forward)
+			if err != nil {
+				return err
+			}
+
+			_, createdForward, err = tx.GetNetworkForward(ctx, n.ID(), memberSpecific, forward.ListenAddress)
 			return err
 		})
 		if err != nil {
@@ -224,23 +600,40 @@ func (n *ovn) ForwardCreate(forward api.NetworkForwardsPost, clientType request.
 		}
 
 		revert.Add(func() {
-			_ = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				currentID, currentForward, err := tx.GetNetworkForward(ctx, n.ID(), memberSpecific, forward.ListenAddress)
+				if err != nil {
+					return err
+				}
+
+				if currentID != forwardID || !reflect.DeepEqual(currentForward.Etag(), createdForward.Etag()) {
+					return api.StatusErrorf(http.StatusConflict, "Network forward %q changed during creation", forward.ListenAddress)
+				}
+
 				return tx.DeleteNetworkForward(ctx, n.ID(), forwardID)
 			})
+			if err != nil {
+				n.logger.Error("Failed reverting network forward database record", logger.Ctx{"listen_address": forward.ListenAddress, "err": err})
+			}
 
-			_ = client.LoadBalancerDelete(n.getLoadBalancerName(forward.ListenAddress))
+			err = n.forwardReconcile(client, listenIPAddress)
+			if err != nil {
+				n.logger.Error("Failed reverting network forward OVN state", logger.Ctx{"listen_address": forward.ListenAddress, "err": err})
+			}
 
 			bgpOwner, err := n.bgpOwner()
 			if err == nil {
-				_ = n.forwardBGPSetupPrefixes(bgpOwner)
+				err = n.forwardBGPSetupPrefixes(bgpOwner)
+			}
+
+			if err != nil {
+				n.logger.Error("Failed reverting network forward BGP prefixes", logger.Ctx{"listen_address": forward.ListenAddress, "err": err})
 			}
 		})
 
-		vips := n.forwardFlattenVIPs(net.ParseIP(forward.ListenAddress), net.ParseIP(forward.Config["target_address"]), portMaps)
-
-		err = client.LoadBalancerApply(n.getLoadBalancerName(forward.ListenAddress), []openvswitch.OVNRouter{n.getRouterName()}, []openvswitch.OVNSwitch{n.getIntSwitchName()}, vips...)
+		err = n.forwardReconcile(client, listenIPAddress)
 		if err != nil {
-			return nil, fmt.Errorf("Failed applying OVN load balancer: %w", err)
+			return nil, err
 		}
 
 		// Notify all other members to refresh their BGP prefixes.
@@ -299,13 +692,9 @@ func (n *ovn) ForwardUpdate(listenAddress string, req api.NetworkForwardPut, cli
 			return err
 		}
 
-		portMaps, err := n.forwardValidate(net.ParseIP(curForward.ListenAddress), req, curForwardID)
+		_, err = n.forwardValidate(net.ParseIP(curForward.ListenAddress), req, curForwardID)
 		if err != nil {
 			return err
-		}
-
-		if req.Config["target_instance"] != "" {
-			return api.StatusErrorf(http.StatusNotImplemented, "Instance-targeted forwards are not yet supported")
 		}
 
 		curForwardEtagHash, err := util.EtagHash(curForward.Etag())
@@ -333,38 +722,10 @@ func (n *ovn) ForwardUpdate(listenAddress string, req api.NetworkForwardPut, cli
 			return fmt.Errorf("Failed getting OVN client: %w", err)
 		}
 
-		vips := n.forwardFlattenVIPs(net.ParseIP(newForward.ListenAddress), net.ParseIP(newForward.Config["target_address"]), portMaps)
-		err = client.LoadBalancerApply(n.getLoadBalancerName(newForward.ListenAddress), []openvswitch.OVNRouter{n.getRouterName()}, []openvswitch.OVNSwitch{n.getIntSwitchName()}, vips...)
-		if err != nil {
-			return fmt.Errorf("Failed applying OVN load balancer: %w", err)
-		}
-
-		revert.Add(func() {
-			// Apply old settings to OVN on failure.
-			portMaps, err := n.forwardValidate(net.ParseIP(curForward.ListenAddress), curForward.Writable(), curForwardID)
-			if err == nil {
-				vips := n.forwardFlattenVIPs(net.ParseIP(curForward.ListenAddress), net.ParseIP(curForward.Config["target_address"]), portMaps)
-				_ = client.LoadBalancerApply(n.getLoadBalancerName(curForward.ListenAddress), []openvswitch.OVNRouter{n.getRouterName()}, []openvswitch.OVNSwitch{n.getIntSwitchName()}, vips...)
-
-				bgpOwner, err := n.bgpOwner()
-				if err == nil {
-					_ = n.forwardBGPSetupPrefixes(bgpOwner)
-				}
-			}
-		})
-
-		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.UpdateNetworkForward(ctx, n.ID(), curForwardID, newForward.Writable())
-		})
+		err = n.forwardUpdateReconciled(client, curForwardID, curForward, &newForward, revert)
 		if err != nil {
 			return err
 		}
-
-		revert.Add(func() {
-			_ = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				return tx.UpdateNetworkForward(ctx, n.ID(), curForwardID, curForward.Writable())
-			})
-		})
 
 		// Notify all other members to refresh their BGP prefixes.
 		notifier, err := cluster.NewOperationNotifier(n.state, n.state.Endpoints.NetworkCert(), n.state.ServerCert(), cluster.NotifyAll)
@@ -402,6 +763,9 @@ func (n *ovn) ForwardUpdate(listenAddress string, req api.NetworkForwardPut, cli
 
 // ForwardDelete deletes a network forward.
 func (n *ovn) ForwardDelete(listenAddress string, clientType request.ClientType) error {
+	reverter := revert.New()
+	defer reverter.Fail()
+
 	if clientType == request.ClientTypeNormal {
 		memberSpecific := false // OVN doesn't support per-member forwards.
 
@@ -424,14 +788,66 @@ func (n *ovn) ForwardDelete(listenAddress string, clientType request.ClientType)
 			return fmt.Errorf("Failed getting OVN client: %w", err)
 		}
 
-		err = client.LoadBalancerDelete(n.getLoadBalancerName(forward.ListenAddress))
-		if err != nil {
-			return fmt.Errorf("Failed deleting OVN load balancer: %w", err)
-		}
-
+		isNAT := forward.Config["target_instance"] != ""
 		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			currentID, currentForward, err := tx.GetNetworkForward(ctx, n.ID(), memberSpecific, forward.ListenAddress)
+			if err != nil {
+				return err
+			}
+
+			if currentID != forwardID || !reflect.DeepEqual(currentForward.Etag(), forward.Etag()) {
+				return api.StatusErrorf(http.StatusConflict, "Network forward %q changed during deletion", forward.ListenAddress)
+			}
+
 			return tx.DeleteNetworkForward(ctx, n.ID(), forwardID)
 		})
+		if err != nil {
+			return err
+		}
+
+		listenIP := net.ParseIP(forward.ListenAddress)
+		reverter.Add(func() {
+			err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				_, _, err := tx.GetNetworkForward(ctx, n.ID(), memberSpecific, forward.ListenAddress)
+				if err == nil {
+					return api.StatusErrorf(http.StatusConflict, "Network forward %q was recreated during deletion", forward.ListenAddress)
+				}
+
+				if !api.StatusErrorCheck(err, http.StatusNotFound) {
+					return err
+				}
+
+				if isNAT {
+					err = n.forwardNATValidate(ctx, tx, listenIP, -1, forward.Writable())
+					if err != nil {
+						return err
+					}
+				}
+
+				post := api.NetworkForwardsPost{ListenAddress: forward.ListenAddress, NetworkForwardPut: forward.Writable()}
+				_, err = tx.CreateNetworkForward(ctx, n.ID(), memberSpecific, &post)
+				return err
+			})
+			if err != nil {
+				n.logger.Error("Failed restoring network forward database record", logger.Ctx{"listen_address": forward.ListenAddress, "err": err})
+			}
+
+			err = n.forwardReconcile(client, listenIP)
+			if err != nil {
+				n.logger.Error("Failed restoring network forward OVN state", logger.Ctx{"listen_address": forward.ListenAddress, "err": err})
+			}
+
+			bgpOwner, err := n.bgpOwner()
+			if err == nil {
+				err = n.forwardBGPSetupPrefixes(bgpOwner)
+			}
+
+			if err != nil {
+				n.logger.Error("Failed restoring network forward BGP prefixes", logger.Ctx{"listen_address": forward.ListenAddress, "err": err})
+			}
+		})
+
+		err = n.forwardReconcile(client, listenIP)
 		if err != nil {
 			return err
 		}
@@ -466,5 +882,6 @@ func (n *ovn) ForwardDelete(listenAddress string, clientType request.ClientType)
 		return fmt.Errorf("Failed applying BGP prefixes for address forwards: %w", err)
 	}
 
+	reverter.Success()
 	return nil
 }

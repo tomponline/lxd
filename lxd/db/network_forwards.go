@@ -200,6 +200,21 @@ func (c *ClusterTx) DeleteNetworkForward(ctx context.Context, networkID int64, f
 	return nil
 }
 
+// GetNetworkForwardTargetInstanceID returns the ID of the instance targeted by a forward.
+func (c *ClusterTx) GetNetworkForwardTargetInstanceID(ctx context.Context, forwardID int64) (int, error) {
+	var instanceID int
+	err := c.tx.QueryRowContext(ctx, `
+SELECT instance_id
+FROM networks_forwards_instances
+WHERE network_forward_id = ?
+`, forwardID).Scan(&instanceID)
+	if err != nil {
+		return 0, fmt.Errorf("Failed loading target instance ID: %w", err)
+	}
+
+	return instanceID, nil
+}
+
 // GetNetworkForward returns the Network Forward ID and info for the given network ID and listen address.
 // If memberSpecific is true, then the search is restricted to forwards that belong to this member or belong to
 // all members.
