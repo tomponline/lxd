@@ -18,6 +18,7 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
 	"github.com/canonical/lxd/lxd/request"
+	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
@@ -779,6 +780,135 @@ func (n *ovn) ForwardUpdate(listenAddress string, req api.NetworkForwardPut, cli
 	}
 
 	revert.Success()
+	return nil
+}
+
+// DeleteInstanceForwards removes NAT rules before forced member removal.
+func DeleteInstanceForwards(ctx context.Context, s *state.State, memberName string) error {
+	if memberName == "" {
+		return errors.New("Member must be specified when deleting instance-targeted forwards")
+	}
+
+	var forwards map[string]map[string][]string
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		forwards, err = tx.GetInstanceNetworkForwards(ctx, memberName)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+	}
+
+	for project, networks := range forwards {
+		for networkName, listenAddresses := range networks {
+			n, err := LoadByName(s, project, networkName)
+			if err != nil {
+				return fmt.Errorf("Failed loading network %q in project %q: %w", networkName, project, err)
+			}
+
+			ovnNetwork, ok := n.(*ovn)
+			if !ok {
+				return fmt.Errorf("Instance-targeted forwards require an OVN network, got %q", n.Type())
+			}
+
+			for _, listenAddress := range listenAddresses {
+				err = ovnNetwork.forwardNATDeleteForMember(ctx, listenAddress, memberName)
+				if err != nil {
+					return fmt.Errorf("Failed cleaning instance-targeted forward %q on network %q in project %q: %w", listenAddress, networkName, project, err)
+				}
+			}
+		}
+	}
+
+	return nil
+}
+
+func (n *ovn) forwardNATDeleteForMember(ctx context.Context, listenAddress string, memberName string) error {
+	listenIP := net.ParseIP(listenAddress)
+	if listenIP == nil {
+		return fmt.Errorf("Invalid forward listen address %q", listenAddress)
+	}
+
+	var forwardID int64
+	var forward *api.NetworkForward
+	var targetInstanceID int
+	err := n.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		forwardID, forward, err = tx.GetNetworkForward(ctx, n.ID(), false, listenAddress)
+		if err != nil {
+			return err
+		}
+
+		if forward.Config["target_instance"] == "" {
+			return api.StatusErrorf(http.StatusConflict, "Network forward %q no longer targets an instance", listenAddress)
+		}
+
+		target, err := networkForwardTargetInstance(ctx, tx, forwardID, n.project)
+		if err != nil {
+			return fmt.Errorf("Failed loading target instance: %w", err)
+		}
+
+		if target.Node != memberName {
+			return api.StatusErrorf(http.StatusConflict, "Network forward %q no longer targets member %q", listenAddress, memberName)
+		}
+
+		targetInstanceID = target.ID
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
+	if err != nil {
+		return fmt.Errorf("Failed getting OVN client: %w", err)
+	}
+
+	err = client.LogicalRouterDNATSNATDelete(n.getRouterName(), listenIP)
+	if err != nil {
+		return fmt.Errorf("Failed deleting OVN NAT rule: %w", err)
+	}
+
+	var currentID int64
+	var currentForward *api.NetworkForward
+	var currentTargetInstanceID int
+	var currentTargetMember string
+	err = n.state.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		currentID, currentForward, err = tx.GetNetworkForward(ctx, n.ID(), false, listenAddress)
+		if api.StatusErrorCheck(err, http.StatusNotFound) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if currentForward.Config["target_instance"] == "" {
+			return nil
+		}
+
+		target, err := networkForwardTargetInstance(ctx, tx, currentID, n.project)
+		if err != nil {
+			return fmt.Errorf("Failed loading target instance: %w", err)
+		}
+
+		currentTargetInstanceID = target.ID
+		currentTargetMember = target.Node
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if currentID != forwardID || currentTargetInstanceID != targetInstanceID || currentTargetMember != memberName ||
+		!reflect.DeepEqual(forward.Etag(), currentForward.Etag()) {
+		err = n.forwardReconcile(client, listenIP)
+		if err != nil {
+			return fmt.Errorf("Failed reconciling changed network forward %q: %w", listenAddress, err)
+		}
+	}
+
 	return nil
 }
 

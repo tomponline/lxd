@@ -233,6 +233,40 @@ WHERE networks_forwards_instances.instance_id = ?
 	return query.SelectStrings(ctx, c.tx, q, args...)
 }
 
+// GetInstanceNetworkForwards returns forward listen addresses targeting instances on a member, by project and network.
+func (c *ClusterTx) GetInstanceNetworkForwards(ctx context.Context, memberName string) (map[string]map[string][]string, error) {
+	q := `
+SELECT projects.name, networks.name, networks_forwards.listen_address
+FROM networks_forwards
+JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+JOIN instances ON instances.id = networks_forwards_instances.instance_id
+JOIN nodes ON nodes.id = instances.node_id
+JOIN networks ON networks.id = networks_forwards.network_id
+JOIN projects ON projects.id = networks.project_id
+WHERE nodes.name = ?
+`
+	forwards := make(map[string]map[string][]string)
+	err := query.Scan(ctx, c.tx, q, func(scan func(dest ...any) error) error {
+		var project, network, listenAddress string
+		err := scan(&project, &network, &listenAddress)
+		if err != nil {
+			return err
+		}
+
+		if forwards[project] == nil {
+			forwards[project] = make(map[string][]string)
+		}
+
+		forwards[project][network] = append(forwards[project][network], listenAddress)
+		return nil
+	}, memberName)
+	if err != nil {
+		return nil, err
+	}
+
+	return forwards, nil
+}
+
 // GetNetworkForward returns the Network Forward ID and info for the given network ID and listen address.
 // If memberSpecific is true, then the search is restricted to forwards that belong to this member or belong to
 // all members.

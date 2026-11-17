@@ -3,11 +3,13 @@ package network
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -18,14 +20,209 @@ import (
 	clusterConfig "github.com/canonical/lxd/lxd/cluster/config"
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
+	"github.com/canonical/lxd/lxd/endpoints"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/network/openvswitch"
+	"github.com/canonical/lxd/lxd/node"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/revert"
 )
+
+func TestDeleteInstanceForwards(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		member         string
+		fail           bool
+		wantNATRemoved []string
+	}{
+		{name: "member spans projects", member: "remote", wantNATRemoved: []string{"192.0.2.11", "192.0.2.12"}},
+		{name: "local member", member: "local", wantNATRemoved: []string{"192.0.2.10", "2001:db8::10"}},
+		{name: "OVN failure preserves target", member: "remote", fail: true},
+		{name: "no targets", member: "missing"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster, cleanup := db.NewTestCluster(t)
+			defer cleanup()
+
+			ctx := context.Background()
+			var networkID, otherNetworkID int64
+			var remoteID int64
+			var globalConfig *clusterConfig.Config
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				var err error
+				globalConfig, err = clusterConfig.Load(ctx, tx)
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.Tx().ExecContext(ctx, `UPDATE nodes SET name = 'local' WHERE id = 1;
+INSERT INTO projects (name, description) VALUES ('other', '');`)
+				if err != nil {
+					return err
+				}
+
+				remoteID, err = tx.CreateNode("remote", "127.0.0.1:1")
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "uplink", "", db.NetworkTypeBridge, nil)
+				if err != nil {
+					return err
+				}
+
+				config := map[string]string{"network": "uplink", "ipv4.nat": "true", "ipv6.nat": "true"}
+				networkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn0", "", db.NetworkTypeOVN, config)
+				if err != nil {
+					return err
+				}
+
+				otherNetworkID, err = tx.CreateNetwork(ctx, "other", "ovn0", "", db.NetworkTypeOVN, config)
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.Tx().ExecContext(ctx, `
+INSERT INTO instances (node_id, name, architecture, type, project_id, description) VALUES
+	(1, 'c1', 1, 0, 1, ''),
+	(?, 'c2', 1, 0, 1, ''),
+	(?, 'c1', 1, 0, (SELECT id FROM projects WHERE name = 'other'), '');
+INSERT INTO instances_config (instance_id, key, value)
+	SELECT id, 'volatile.uuid', name FROM instances;
+INSERT INTO instances_devices (instance_id, name, type)
+	SELECT id, 'eth0', 1 FROM instances;
+INSERT INTO instances_devices_config (instance_device_id, key, value)
+	SELECT id, 'network', 'ovn0' FROM instances_devices;
+`, remoteID, remoteID)
+				return err
+			})
+			require.NoError(t, err)
+
+			forwards := []struct {
+				network  int64
+				address  string
+				instance string
+			}{
+				{networkID, "192.0.2.10", "c1"},
+				{networkID, "192.0.2.11", "c2"},
+				{otherNetworkID, "192.0.2.12", "c1"},
+				{networkID, "2001:db8::10", "c1"},
+				{networkID, "192.0.2.20", ""},
+			}
+
+			for _, forward := range forwards {
+				err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					config := map[string]string{"target_address": "10.0.0.2"}
+					if forward.instance != "" {
+						config = map[string]string{"target_instance": forward.instance, "target_device": "eth0"}
+					}
+
+					_, err := tx.CreateNetworkForward(ctx, forward.network, false, &api.NetworkForwardsPost{
+						ListenAddress: forward.address, NetworkForwardPut: api.NetworkForwardPut{Config: config},
+					})
+					return err
+				})
+				require.NoError(t, err)
+			}
+
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "args")
+			script := `#!/bin/sh
+printf '%s\n' "$@" >> "$OVN_TEST_LOG"
+case " $* " in
+	*" lr-nat-del "*)
+		if [ "$OVN_TEST_FAIL" = 1 ]; then echo "NAT deletion failed" >&2; exit 1; fi ;;
+esac
+`
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "ovn-nbctl"), []byte(script), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "ovs-vsctl"), []byte("#!/bin/sh\nprintf '%s\\n' '\"\"'\n"), 0o755))
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("OVN_TEST_LOG", logPath)
+			t.Setenv("OVN_TEST_FAIL", "")
+			if tt.fail {
+				t.Setenv("OVN_TEST_FAIL", "1")
+			}
+
+			nodeDB, nodeCleanup := db.NewTestNode(t)
+			defer nodeCleanup()
+			var localConfig *node.Config
+			err = nodeDB.Transaction(ctx, func(ctx context.Context, tx *db.NodeTx) error {
+				var err error
+				localConfig, err = node.ConfigLoad(ctx, tx)
+				return err
+			})
+			require.NoError(t, err)
+
+			cert := shared.TestingKeyPair()
+			e := &endpoints.Endpoints{}
+			e.NetworkUpdateCert(cert)
+			s := &state.State{
+				DB: &db.DB{Cluster: cluster}, GlobalConfig: globalConfig, LocalConfig: localConfig,
+				Endpoints: e, ServerCert: func() *shared.CertInfo { return cert },
+				ServerName: "local", ServerClustered: tt.member == "remote", BGP: bgp.NewServer(),
+			}
+
+			if tt.name == "member spans projects" {
+				n, err := LoadByName(s, api.ProjectDefaultName, "ovn0")
+				require.NoError(t, err)
+				ovnNetwork, ok := n.(*ovn)
+				require.True(t, ok)
+				for _, address := range []string{"192.0.2.10", "192.0.2.20"} {
+					err = ovnNetwork.forwardNATDeleteForMember(ctx, address, "remote")
+					require.True(t, api.StatusErrorCheck(err, http.StatusConflict), "Unexpected error: %v", err)
+				}
+			}
+
+			err = DeleteInstanceForwards(ctx, s, tt.member)
+			if tt.fail {
+				require.ErrorContains(t, err, "NAT deletion failed")
+			} else {
+				require.NoError(t, err)
+			}
+
+			if tt.member != "" && !tt.fail {
+				memberID := int64(1)
+				if tt.member == "remote" {
+					memberID = remoteID
+				}
+
+				err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					return tx.ClearNode(ctx, memberID)
+				})
+				require.NoError(t, err)
+			}
+
+			var log []byte
+			if tt.member != "missing" {
+				log, err = os.ReadFile(logPath)
+				require.NoError(t, err)
+			}
+
+			for _, forward := range forwards {
+				natRemoved := slices.Contains(tt.wantNATRemoved, forward.address)
+				err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					_, current, err := tx.GetNetworkForward(ctx, forward.network, false, forward.address)
+					require.NoError(t, err)
+					if natRemoved {
+						require.Empty(t, current.Config["target_instance"])
+						require.Empty(t, current.Config["target_device"])
+						require.Equal(t, forward.address, current.ListenAddress)
+					}
+
+					return nil
+				})
+				require.NoError(t, err)
+				if forward.instance != "" && !tt.fail {
+					require.Equal(t, natRemoved, strings.Contains(string(log), fmt.Sprintf("lr-nat-del\nlxd-net%d-lr\ndnat_and_snat\n%s\n", forward.network, forward.address)))
+				}
+			}
+		})
+	}
+}
 
 func TestForwardValidateInstanceConfig(t *testing.T) {
 	tests := []struct {
@@ -109,6 +306,7 @@ VALUES (1, 'c1', 1, 0, 1, '') RETURNING id
 	require.NoError(t, err)
 
 	n := ovn{common: common{id: networkID, state: &state.State{DB: &db.DB{Cluster: cluster}}}}
+
 	for _, tt := range []struct {
 		name     string
 		id       int
