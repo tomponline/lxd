@@ -12,6 +12,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChassisGroupChassisDelete(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "args")
+	script := `#!/bin/sh
+case " $* " in
+	*" find ha_chassis "*)
+		printf '%s\n' "11111111-1111-1111-1111-111111111111,node1" "22222222-2222-2222-2222-222222222222,node2"
+		;;
+	*" find ha_chassis_group "*)
+		printf '%s\n' "group1" "11111111-1111-1111-1111-111111111111 22222222-2222-2222-2222-222222222222"
+		;;
+	*" --if-exists remove ha_chassis_group group1 ha_chassis 11111111-1111-1111-1111-111111111111 "*)
+		# The reference no longer exists when the removal runs.
+		printf '%s\n' removed >> "$OVN_TEST_LOG"
+		;;
+	*)
+		printf 'Unexpected command: %s\n' "$*" >&2
+		exit 1
+		;;
+esac
+`
+	err := os.WriteFile(filepath.Join(dir, "ovn-nbctl"), []byte(script), 0o755)
+	require.NoError(t, err)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OVN_TEST_LOG", logPath)
+
+	ovn := &OVN{nbDBAddr: "tcp:127.0.0.1:6641"}
+	require.NoError(t, ovn.ChassisGroupChassisDelete("group1", "node1"))
+	log, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	require.Equal(t, "removed\n", string(log))
+}
+
 func TestLogicalRouterDNATSNATDeleteAll(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "args")
