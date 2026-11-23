@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -41,6 +42,39 @@ func TestUpdateFromV0(t *testing.T) {
 	var sqliteErr sqlite3.Error
 	require.ErrorAs(t, err, &sqliteErr)
 	require.Equal(t, sqlite3.ErrConstraintUnique, sqliteErr.ExtendedCode)
+}
+
+func TestPendingTLSIdentityLookupByType(t *testing.T) {
+	ctx := t.Context()
+	conn, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = Schema().Ensure(conn)
+	require.NoError(t, err)
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	const secret = "shared-secret"
+	for _, typ := range []IdentityType{api.IdentityTypeCertificateClientPending, api.IdentityTypeCertificateConstituentPending} {
+		id, err := query.Create(ctx, tx, IdentitiesRow{
+			AuthMethod: api.AuthenticationMethodTLS,
+			Type:       typ,
+			Identifier: string(typ),
+			Name:       string(typ),
+			Metadata:   `{"secret":"shared-secret"}`,
+		})
+		require.NoError(t, err)
+		row, err := GetPendingTLSIdentityByTypeAndTokenSecret(ctx, tx, typ, secret)
+		require.NoError(t, err)
+		require.Equal(t, id, row.ID)
+	}
+
+	client, err := GetPendingTLSIdentityByTypeAndTokenSecret(ctx, tx, api.IdentityTypeCertificateClientPending, secret)
+	require.NoError(t, err)
+	require.Equal(t, IdentityType(api.IdentityTypeCertificateClientPending), client.Type)
+	_, err = GetPendingTLSIdentityByTypeAndTokenSecret(ctx, tx, api.IdentityTypeCertificateClusterLinkPending, secret)
+	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound), "%v", err)
 }
 
 func TestUpdateFromV1_Certificates(t *testing.T) {

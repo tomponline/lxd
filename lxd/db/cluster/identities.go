@@ -121,6 +121,8 @@ func (i IdentityType) ActiveType() (IdentityType, error) {
 		return api.IdentityTypeCertificateClient, nil
 	case api.IdentityTypeCertificateClusterLinkPending:
 		return api.IdentityTypeCertificateClusterLink, nil
+	case api.IdentityTypeCertificateConstituentPending:
+		return api.IdentityTypeCertificateConstituent, nil
 	case api.IdentityTypeBearerTokenClientPending:
 		return api.IdentityTypeBearerTokenClient, nil
 	case api.IdentityTypeBearerTokenDevLXDPending:
@@ -510,6 +512,27 @@ func ActivateTLSIdentity(ctx context.Context, tx *sql.Tx, identifier uuid.UUID, 
 
 	ident.Identifier = shared.CertFingerprint(cert)
 	ident.Type = identityTypeActive
+	if ident.Type == api.IdentityTypeCertificateConstituent {
+		metadata := map[string]json.RawMessage{}
+		err = json.Unmarshal([]byte(ident.Metadata), &metadata)
+		if err != nil {
+			return fmt.Errorf("Failed decoding pending constituent identity metadata: %w", err)
+		}
+
+		// The token is spent and the member and type are stored on the constituent.
+		delete(metadata, "secret")
+		delete(metadata, "expiry")
+		delete(metadata, "member_id")
+		delete(metadata, "type")
+
+		data, err := json.Marshal(metadata)
+		if err != nil {
+			return fmt.Errorf("Failed encoding constituent identity metadata: %w", err)
+		}
+
+		ident.Metadata = string(data)
+	}
+
 	pemCert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
 	err = setIdentityCertificate(ctx, tx, true, ident.ID, ident.Identifier, pemCert)
 	if err != nil {
@@ -531,13 +554,32 @@ var pendingTLSIdentityTypes = func() (result []int64) {
 	return result
 }
 
-// GetPendingTLSIdentityByTokenSecret gets a single identity of type [identityTypeCertificateClientPending] or [identityTypeCertificateClusterLinkPending] with the given secret in its metadata. If no pending identity is found, an [api.StatusError] is returned with [http.StatusNotFound].
+// GetPendingTLSIdentityByTokenSecret gets a pending TLS identity with the given secret in its metadata.
+// If no pending identity is found, an [api.StatusError] is returned with [http.StatusNotFound].
 func GetPendingTLSIdentityByTokenSecret(ctx context.Context, tx *sql.Tx, secret string) (*IdentitiesRow, error) {
-	clause := fmt.Sprintf(`
-	WHERE identities.type IN %s
-	AND json_extract(identities.metadata, '$.secret') = ?`, query.IntParams(pendingTLSIdentityTypes()...))
+	return getPendingTLSIdentityByTokenSecret(ctx, tx, secret, pendingTLSIdentityTypes()...)
+}
 
-	ident, err := query.SelectOne[IdentitiesRow](ctx, tx, clause, secret)
+// GetPendingTLSIdentityByTypeAndTokenSecret gets a pending TLS identity for a specific token flow.
+func GetPendingTLSIdentityByTypeAndTokenSecret(ctx context.Context, tx *sql.Tx, pendingType IdentityType, secret string) (*IdentitiesRow, error) {
+	t, err := identity.New(string(pendingType))
+	if err != nil {
+		return nil, err
+	}
+
+	if !t.IsPending() || t.AuthenticationMethod() != api.AuthenticationMethodTLS {
+		return nil, fmt.Errorf("Invalid pending TLS identity type %q", pendingType)
+	}
+
+	return getPendingTLSIdentityByTokenSecret(ctx, tx, secret, t.Code())
+}
+
+func getPendingTLSIdentityByTokenSecret(ctx context.Context, tx *sql.Tx, secret string, typeCodes ...int64) (*IdentitiesRow, error) {
+	clause := fmt.Sprintf(`
+	WHERE identities.auth_method = ? AND identities.type IN %s
+	AND json_extract(identities.metadata, '$.secret') = ?`, query.IntParams(typeCodes...))
+
+	ident, err := query.SelectOne[IdentitiesRow](ctx, tx, clause, AuthMethod(api.AuthenticationMethodTLS), secret)
 	if err != nil {
 		if api.StatusErrorCheck(err, http.StatusNotFound) {
 			// Maintain error message for clarity.
