@@ -416,6 +416,14 @@ type InstanceServer interface {
 	UpdateClusterLink(name string, clusterLink api.ClusterLinkPut, ETag string) (err error)
 	RenameClusterLink(name string, clusterLink api.ClusterLinkPost) (err error)
 	DeleteClusterLink(name string) (err error)
+	GetClusterConstituent(name string) (constituent *api.Constituent, ETag string, err error)
+	GetClusterConstituentNames() (constituentNames []string, err error)
+	GetClusterConstituents() (constituents []api.ConstituentInfo, err error)
+	GetClusterConstituentState(name string) (constituentState *api.ConstituentState, ETag string, err error)
+	CreateClusterConstituentToken(constituent api.ConstituentPost) (certificateAddToken *api.CertificateAddToken, err error)
+	UpdateClusterConstituent(name string, constituent api.ConstituentPut, ETag string) (err error)
+	PatchClusterConstituent(name string, constituent api.ConstituentPut, ETag string) (err error)
+	DeleteClusterConstituent(name string) (err error)
 
 	// Replicator functions
 	GetReplicators(project string) (replicators []api.Replicator, err error)
