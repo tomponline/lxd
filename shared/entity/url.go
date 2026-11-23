@@ -340,6 +340,11 @@ func ClusterLinkURL(clusterLinkName string) *api.URL {
 	return TypeClusterLink.urlMust("", "", clusterLinkName)
 }
 
+// ConstituentURL returns an [*api.URL] to a constituent.
+func ConstituentURL(name string) *api.URL {
+	return TypeClusterConstituent.urlMust("", "", name)
+}
+
 // ReplicatorURL returns an [*api.URL] to a replicator.
 func ReplicatorURL(projectName string, replicatorName string) *api.URL {
 	return TypeReplicator.urlMust(projectName, "", replicatorName)
