@@ -16,6 +16,13 @@ To run only the integration tests, run from the test directory:
 sudo -E ./main.sh
 ```
 
+To run just the DPU integration tests, build the test binaries with `make` and
+run from the test directory:
+
+```sh
+sudo -E ./main.sh group:dpu
+```
+
 ## Snap integration tests
 
 Snap integration test scripts are in `test/snap/` and can be run directly

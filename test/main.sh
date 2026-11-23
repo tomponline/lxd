@@ -182,7 +182,7 @@ run_dependency_checks() {
   fi
 
   echo "==> Checking test dependencies"
-  if ! check_dependencies devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo; then
+  if ! check_dependencies devlxd-client lxd-client fuidshift lxd-dpu-agent mini-acme mini-loki mini-oidc sysinfo; then
     make -C "${MAIN_DIR}/.." test-binaries
   fi
 
