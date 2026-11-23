@@ -766,10 +766,21 @@ func createIdentityTLSUntrusted(ctx context.Context, s *state.State, peerCertifi
 		return response.Forbidden(nil)
 	}
 
-	// If so then check there is a matching pending TLS identity.
-	identifier, err := tlsIdentityTokenValidate(ctx, s, *joinToken)
+	// Unidirectional cluster links also redeem their tokens through this endpoint.
+	var pendingType dbCluster.IdentityType
+	switch joinToken.Type {
+	case api.IdentityTypeCertificateClient:
+		pendingType = api.IdentityTypeCertificateClientPending
+	case api.IdentityTypeCertificateClusterLink:
+		pendingType = api.IdentityTypeCertificateClusterLinkPending
+	default:
+		return response.Forbidden(nil)
+	}
+
+	// Check there is a matching pending TLS identity of the expected type.
+	identifier, err := tlsIdentityTokenValidate(ctx, s, *joinToken, pendingType)
 	if err != nil {
-		return response.InternalError(fmt.Errorf("Failed during search for pending TLS identity: %w", err))
+		return response.SmartError(fmt.Errorf("Failed during search for pending TLS identity: %w", err))
 	}
 
 	// Activate the pending identity with the certificate.
@@ -980,13 +991,17 @@ func createIdentityTLSPending(ctx context.Context, s *state.State, req api.Ident
 	return response.SyncResponseLocation(true, token, lc.Source)
 }
 
-func tlsIdentityTokenValidate(ctx context.Context, s *state.State, token api.CertificateAddToken) (uuid.UUID, error) {
+func tlsIdentityTokenValidate(ctx context.Context, s *state.State, token api.CertificateAddToken, expectedType dbCluster.IdentityType) (uuid.UUID, error) {
 	var id *dbCluster.IdentitiesRow
 	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
 		var err error
-		id, err = dbCluster.GetPendingTLSIdentityByTokenSecret(ctx, tx.Tx(), token.Secret)
+		id, err = dbCluster.GetPendingTLSIdentityByTypeAndTokenSecret(ctx, tx.Tx(), expectedType, token.Secret)
 		return err
 	})
+	if api.StatusErrorCheck(err, http.StatusNotFound) {
+		return uuid.UUID{}, api.NewStatusError(http.StatusForbidden, "Invalid trust token")
+	}
+
 	if err != nil {
 		return uuid.UUID{}, fmt.Errorf("Failed finding a matching pending identity: %w", err)
 	}
