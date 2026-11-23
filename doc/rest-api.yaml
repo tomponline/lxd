@@ -1095,6 +1095,149 @@ definitions:
                 x-go-name: ServerName
         type: object
         x-go-package: github.com/canonical/lxd/shared/api
+    Constituent:
+        properties:
+            address:
+                description: Address is the address LXD uses to reach the constituent.
+                example: 10.0.0.5:8443
+                type: string
+                x-go-name: Address
+            config:
+                additionalProperties:
+                    type: string
+                description: Config is the constituent's configuration.
+                example:
+                    user.foo: bar
+                type: object
+                x-go-name: Config
+            member:
+                description: Member is the name of the cluster member that owns the constituent.
+                example: host0
+                type: string
+                x-go-name: Member
+            name:
+                description: Name is the name of the constituent.
+                example: dpu0
+                type: string
+                x-go-name: Name
+            type:
+                description: Type is the constituent's type.
+                example: dpu
+                type: string
+                x-go-name: Type
+        title: Constituent represents something LXD manages which is not part of the dqlite cluster.
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
+    ConstituentInfo:
+        properties:
+            address:
+                description: Address is the address LXD uses to reach the constituent.
+                example: 10.0.0.5:8443
+                type: string
+                x-go-name: Address
+            config:
+                additionalProperties:
+                    type: string
+                description: Config is the constituent's configuration.
+                example:
+                    user.foo: bar
+                type: object
+                x-go-name: Config
+            member:
+                description: Member is the name of the cluster member that owns the constituent.
+                example: host0
+                type: string
+                x-go-name: Member
+            name:
+                description: Name is the name of the constituent.
+                example: dpu0
+                type: string
+                x-go-name: Name
+            state:
+                $ref: '#/definitions/ConstituentState'
+            type:
+                description: Type is the constituent's type.
+                example: dpu
+                type: string
+                x-go-name: Type
+        title: ConstituentInfo combines a constituent record with its current state.
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
+    ConstituentJoinPost:
+        properties:
+            address:
+                description: Address is the constituent's own address.
+                example: 10.0.0.5:8443
+                type: string
+                x-go-name: Address
+            token:
+                description: Token is the encoded join token issued by LXD.
+                type: string
+                x-go-name: Token
+        title: ConstituentJoinPost is sent by a constituent when it joins.
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
+    ConstituentPost:
+        properties:
+            name:
+                description: Name is the name of the constituent.
+                example: dpu0
+                type: string
+                x-go-name: Name
+            type:
+                description: Type is the constituent's type.
+                example: dpu
+                type: string
+                x-go-name: Type
+        title: ConstituentPost is used to request a constituent join token.
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
+    ConstituentPut:
+        properties:
+            config:
+                additionalProperties:
+                    type: string
+                description: Config is the constituent's configuration.
+                example:
+                    user.foo: bar
+                type: object
+                x-go-name: Config
+        title: ConstituentPut contains the editable fields of a Constituent.
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
+    ConstituentState:
+        properties:
+            reachable:
+                description: Reachable is true while the constituent's agent answers.
+                example: true
+                type: boolean
+                x-go-name: Reachable
+            trusted:
+                description: Trusted is true once the constituent's identity has been activated.
+                example: true
+                type: boolean
+                x-go-name: Trusted
+        title: ConstituentState represents whether LXD trusts a constituent and whether its agent answers.
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
+    DPUAgentStatus:
+        properties:
+            api_extensions:
+                description: APIExtensions is the set of features the agent supports.
+                example:
+                    - dpu_agent
+                items:
+                    type: string
+                type: array
+                x-go-name: APIExtensions
+            api_version:
+                description: APIVersion is the agent's API version.
+                example: "1.0"
+                type: string
+                x-go-name: APIVersion
+        title: DPUAgentStatus is the metadata returned by a DPU agent's GET /1.0 endpoint.
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
     Event:
         description: Event represents an event entry (over websocket)
         properties:
@@ -11256,6 +11399,223 @@ paths:
             summary: Update the certificate for the cluster
             tags:
                 - cluster
+    /1.0/cluster/constituents:
+        get:
+            description: Returns the URLs of active constituents.
+            operationId: cluster_constituents_get
+            responses:
+                "200":
+                    description: Sync response
+                    schema:
+                        properties:
+                            metadata:
+                                items:
+                                    type: string
+                                type: array
+                        type: object
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: List constituents
+            tags:
+                - cluster-constituents
+        post:
+            description: The operation metadata holds the single-use certificate add token, bound to the issuing member.
+            operationId: cluster_constituents_post
+            parameters:
+                - in: body
+                  name: constituent
+                  required: true
+                  schema:
+                    $ref: '#/definitions/ConstituentPost'
+            responses:
+                "202":
+                    $ref: '#/responses/Operation'
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "409":
+                    description: Constituent name already in use
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: Issue a constituent join token
+            tags:
+                - cluster-constituents
+    /1.0/cluster/constituents/{name}:
+        delete:
+            description: Remove a constituent and its certificate
+            operationId: cluster_constituent_delete
+            parameters:
+                - in: path
+                  name: name
+                  required: true
+                  type: string
+            responses:
+                "200":
+                    $ref: '#/responses/EmptySyncResponse'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            tags:
+                - cluster-constituents
+        get:
+            description: Get a constituent
+            operationId: cluster_constituent_get
+            parameters:
+                - in: path
+                  name: name
+                  required: true
+                  type: string
+            responses:
+                "200":
+                    description: Sync response
+                    schema:
+                        properties:
+                            metadata:
+                                $ref: '#/definitions/Constituent'
+                        type: object
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            tags:
+                - cluster-constituents
+        patch:
+            description: Update selected configuration keys of a constituent
+            operationId: cluster_constituent_patch
+            parameters:
+                - in: path
+                  name: name
+                  required: true
+                  type: string
+                - in: body
+                  name: constituent
+                  required: true
+                  schema:
+                    $ref: '#/definitions/ConstituentPut'
+            responses:
+                "200":
+                    $ref: '#/responses/EmptySyncResponse'
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "412":
+                    $ref: '#/responses/PreconditionFailed'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            tags:
+                - cluster-constituents
+        put:
+            description: Replace a constituent's configuration
+            operationId: cluster_constituent_put
+            parameters:
+                - in: path
+                  name: name
+                  required: true
+                  type: string
+                - in: body
+                  name: constituent
+                  required: true
+                  schema:
+                    $ref: '#/definitions/ConstituentPut'
+            responses:
+                "200":
+                    $ref: '#/responses/EmptySyncResponse'
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "412":
+                    $ref: '#/responses/PreconditionFailed'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            tags:
+                - cluster-constituents
+    /1.0/cluster/constituents/{name}/state:
+        get:
+            description: Get a constituent's state
+            operationId: cluster_constituent_state_get
+            parameters:
+                - in: path
+                  name: name
+                  required: true
+                  type: string
+            responses:
+                "200":
+                    description: Sync response
+                    schema:
+                        properties:
+                            metadata:
+                                $ref: '#/definitions/ConstituentState'
+                        type: object
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "404":
+                    $ref: '#/responses/NotFound'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            tags:
+                - cluster-constituents
+    /1.0/cluster/constituents/accept:
+        post:
+            description: |-
+                Requires a constituent join token and a TLS client certificate. The address must
+                be a literal IP address and port, and the constituent must present the same
+                leaf certificate when the issuing member connects back to it.
+            operationId: cluster_constituents_accept_post
+            parameters:
+                - in: body
+                  name: join
+                  required: true
+                  schema:
+                    $ref: '#/definitions/ConstituentJoinPost'
+            responses:
+                "201":
+                    $ref: '#/responses/EmptySyncResponse'
+                "400":
+                    $ref: '#/responses/BadRequest'
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "409":
+                    description: Constituent name, address or certificate already in use
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: Accept a constituent join
+            tags:
+                - cluster-constituents
+    /1.0/cluster/constituents?recursion=1:
+        get:
+            description: Returns the records and current state of active constituents.
+            operationId: cluster_constituents_get_recursion1
+            responses:
+                "200":
+                    description: Sync response
+                    schema:
+                        properties:
+                            metadata:
+                                items:
+                                    $ref: '#/definitions/ConstituentInfo'
+                                type: array
+                        type: object
+                "403":
+                    $ref: '#/responses/Forbidden'
+                "500":
+                    $ref: '#/responses/InternalServerError'
+            summary: List constituent records
+            tags:
+                - cluster-constituents
     /1.0/cluster/groups:
         get:
             description: Returns a list of cluster groups (URLs).

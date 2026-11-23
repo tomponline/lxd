@@ -3904,3 +3904,10 @@ To test this extension please follow the instructions below:
    ```bash
    lxc launch ubuntu:26.04 m1 --microvm
    ```
+
+(extension-cluster-constituents)=
+## `cluster_constituents`
+
+Adds a directory of constituents owned by LXD members, initially for DPU agents. Authenticated clients can list and inspect constituents under `/1.0/cluster/constituents`. Recursive listings show whether each constituent is trusted and reachable. For a single constituent, that state is available from its `/state` endpoint. Users with the `can_edit` entitlement on the server can issue a join token, remove a constituent, or update its `user.*` configuration. `PUT` replaces the configuration and `PATCH` changes only the supplied keys; an empty value removes a key.
+
+The member that issues the single-use, expiring token handles the agent's join at `/1.0/cluster/constituents/accept`. The agent presents its TLS certificate and reports a literal IP address and port. The member verifies that the agent answers at that address with the same certificate before recording the constituent. That certificate does not grant access as an LXD client or cluster member.
