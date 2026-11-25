@@ -42,9 +42,17 @@ func run(args []string) error {
 		return fmt.Errorf("Unknown command %q", remaining[0])
 	}
 
-	if len(remaining) != 2 {
+	joinFlags := flag.NewFlagSet("join", flag.ContinueOnError)
+	force := joinFlags.Bool("force", false, "Re-pair even when the state directory already holds a matching or different association")
+
+	err = joinFlags.Parse(remaining[1:])
+	if err != nil {
+		return err
+	}
+
+	if joinFlags.NArg() != 1 {
 		return errors.New("Join requires a token")
 	}
 
-	return join(*stateDir, *listenAddress, remaining[1])
+	return join(*stateDir, *listenAddress, joinFlags.Arg(0), *force)
 }

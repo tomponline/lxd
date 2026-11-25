@@ -66,48 +66,59 @@ func loadState(stateDir string) (*agentState, error) {
 	return state, nil
 }
 
-// writeState atomically replaces the state file.
-func writeState(stateDir string, state *agentState) error {
+// stageState writes the association to a temporary file next to the state file,
+// so that only the final rename can fail after the join token is redeemed.
+func stageState(stateDir string, state *agentState) (string, error) {
 	data, err := yaml.Marshal(state)
 	if err != nil {
-		return fmt.Errorf("Failed encoding state file: %w", err)
+		return "", fmt.Errorf("Failed encoding state file: %w", err)
 	}
 
 	tmp, err := os.CreateTemp(stateDir, ".state-*.tmp")
 	if err != nil {
-		return fmt.Errorf("Failed creating state file: %w", err)
+		return "", fmt.Errorf("Failed creating state file: %w", err)
 	}
 
 	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
 
 	err = tmp.Chmod(0600)
 	if err != nil {
-		_ = tmp.Close()
+		cleanup()
 
-		return fmt.Errorf("Failed securing state file: %w", err)
+		return "", fmt.Errorf("Failed securing state file: %w", err)
 	}
 
 	_, err = tmp.Write(data)
 	if err != nil {
-		_ = tmp.Close()
+		cleanup()
 
-		return fmt.Errorf("Failed writing state file: %w", err)
+		return "", fmt.Errorf("Failed writing state file: %w", err)
 	}
 
 	err = tmp.Sync()
 	if err != nil {
-		_ = tmp.Close()
+		cleanup()
 
-		return fmt.Errorf("Failed syncing state file: %w", err)
+		return "", fmt.Errorf("Failed syncing state file: %w", err)
 	}
 
 	err = tmp.Close()
 	if err != nil {
-		return fmt.Errorf("Failed closing state file: %w", err)
+		_ = os.Remove(tmpName)
+
+		return "", fmt.Errorf("Failed closing state file: %w", err)
 	}
 
-	err = os.Rename(tmpName, filepath.Join(stateDir, stateFileName))
+	return tmpName, nil
+}
+
+// commitState atomically replaces the state file with the staged association.
+func commitState(stateDir string, staged string) error {
+	err := os.Rename(staged, filepath.Join(stateDir, stateFileName))
 	if err != nil {
 		return fmt.Errorf("Failed replacing state file: %w", err)
 	}
@@ -468,6 +479,22 @@ func dialHost(address string, fingerprint string, pair tls.Certificate) (*tls.Co
 	return conn, hostCert, nil
 }
 
+// dialHosts tries the token's addresses in order until one presents the
+// certificate whose fingerprint the token carries.
+func dialHosts(addresses []string, fingerprint string, pair tls.Certificate) (string, *tls.Conn, *x509.Certificate, error) {
+	failures := make([]error, 0, len(addresses))
+	for _, address := range addresses {
+		conn, cert, err := dialHost(address, fingerprint, pair)
+		if err == nil {
+			return address, conn, cert, nil
+		}
+
+		failures = append(failures, fmt.Errorf("%s: %w", address, err))
+	}
+
+	return "", nil, nil, fmt.Errorf("Failed connecting to LXD at any join token address: %w", errors.Join(failures...))
+}
+
 func postJoin(conn *tls.Conn, hostAddress string, listenAddress string, token string, timeout time.Duration) (int, []byte, error) {
 	body, err := json.Marshal(api.ConstituentJoinPost{Token: token, Address: listenAddress})
 	if err != nil {
@@ -508,20 +535,12 @@ func postJoin(conn *tls.Conn, hostAddress string, listenAddress string, token st
 	return resp.StatusCode, data, nil
 }
 
-// join associates the agent with the LXD host named by the token.
-func join(stateDir string, listenAddress string, tokenString string) error {
+// join associates the agent with the LXD host named by the token. With force it
+// re-pairs even when the state directory already holds an association.
+func join(stateDir string, listenAddress string, tokenString string, force bool) error {
 	err := os.MkdirAll(stateDir, 0700)
 	if err != nil {
 		return fmt.Errorf("Failed creating state directory: %w", err)
-	}
-
-	_, err = os.Stat(filepath.Join(stateDir, stateFileName))
-	if err == nil {
-		return nil
-	}
-
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("Failed checking state file: %w", err)
 	}
 
 	token, err := shared.CertificateTokenDecode(tokenString)
@@ -531,6 +550,31 @@ func join(stateDir string, listenAddress string, tokenString string) error {
 
 	if token.Type != api.IdentityTypeCertificateConstituent {
 		return errors.New("Join token is not a constituent token")
+	}
+
+	if !force {
+		state, err := loadState(stateDir)
+		if err == nil {
+			if state.Name != token.ClientName {
+				return fmt.Errorf("Agent is already paired as %q with %s; re-run join with --force to re-pair it with a new token", state.Name, state.Address)
+			}
+
+			paired, err := parseCertificate([]byte(state.HostCertificate))
+			if err != nil {
+				return fmt.Errorf("Failed parsing host certificate: %w", err)
+			}
+
+			if !strings.EqualFold(certificateFingerprint(paired), token.Fingerprint) {
+				return fmt.Errorf("Agent is already paired as %q with %s and the host certificate changed; re-run join with --force to re-pin it", state.Name, state.Address)
+			}
+
+			// The saved association matches the token, so re-joining is a no-op.
+			return nil
+		}
+
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("Failed loading the saved association (re-run join with --force to replace it): %w", err)
+		}
 	}
 
 	if !token.ExpiresAt.IsZero() && time.Now().After(token.ExpiresAt) {
@@ -547,13 +591,27 @@ func join(stateDir string, listenAddress string, tokenString string) error {
 		return err
 	}
 
-	hostAddress := token.Addresses[0]
-	conn, hostCert, err := dialHost(hostAddress, token.Fingerprint, pair)
+	hostAddress, conn, hostCert, err := dialHosts(token.Addresses, token.Fingerprint, pair)
 	if err != nil {
 		return err
 	}
 
 	defer func() { _ = conn.Close() }()
+
+	state := &agentState{
+		Name:            token.ClientName,
+		Address:         hostAddress,
+		HostCertificate: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hostCert.Raw})),
+	}
+
+	// Persist the association before the token is redeemed, so that only the
+	// final rename can fail once LXD has accepted the join.
+	staged, err := stageState(stateDir, state)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = os.Remove(staged) }()
 
 	server, listener, errCh, err := startServer(listenAddress, pair, hostCert)
 	if err != nil {
@@ -571,15 +629,9 @@ func join(stateDir string, listenAddress string, tokenString string) error {
 		return fmt.Errorf("LXD rejected the join: %s: %s", http.StatusText(status), strings.TrimSpace(string(body)))
 	}
 
-	state := &agentState{
-		Name:            token.ClientName,
-		Address:         hostAddress,
-		HostCertificate: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: hostCert.Raw})),
-	}
-
-	err = writeState(stateDir, state)
+	err = commitState(stateDir, staged)
 	if err != nil {
-		return err
+		return fmt.Errorf("Failed saving the association after LXD accepted the join (the join token has been consumed): %w", err)
 	}
 
 	return nil

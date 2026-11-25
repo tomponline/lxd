@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 )
 
@@ -195,7 +196,7 @@ func TestJoinRestartAndIdempotentRejoin(t *testing.T) {
 		ExpiresAt:   time.Now().Add(time.Hour),
 	}
 
-	require.NoError(t, join(stateDir, address, token.String()))
+	require.NoError(t, join(stateDir, address, token.String(), false))
 
 	state, err := os.ReadFile(filepath.Join(stateDir, stateFileName))
 	require.NoError(t, err)
@@ -225,7 +226,7 @@ func TestJoinRestartAndIdempotentRejoin(t *testing.T) {
 	host.Close()
 	before := calls.Load()
 
-	require.NoError(t, join(stateDir, address, token.String()))
+	require.NoError(t, join(stateDir, address, token.String(), false))
 
 	after, err := os.ReadFile(filepath.Join(stateDir, stateFileName))
 	require.NoError(t, err)
@@ -241,8 +242,100 @@ func TestJoinRejectsTokenWithoutSecret(t *testing.T) {
 		Fingerprint: strings.Repeat("0", 64),
 	}
 
-	err := join(t.TempDir(), "127.0.0.1:9443", token.String())
+	err := join(t.TempDir(), "127.0.0.1:9443", token.String(), false)
 	require.ErrorContains(t, err, "No secret in certificate add token")
+}
+
+func TestJoinMismatchedTokenRequiresForce(t *testing.T) {
+	stateDir := t.TempDir()
+	address := allocateAddress(t)
+
+	var calls atomic.Int32
+	host := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"type":"sync","status":"Success","status_code":201,"metadata":null}`)
+	}))
+	host.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	host.StartTLS()
+	defer host.Close()
+
+	token := api.CertificateAddToken{
+		ClientName:  "dpu0",
+		Type:        api.IdentityTypeCertificateConstituent,
+		Addresses:   []string{host.Listener.Addr().String()},
+		Fingerprint: fmt.Sprintf("%x", sha256.Sum256(host.Certificate().Raw)),
+		Secret:      "join-secret",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}
+
+	require.NoError(t, join(stateDir, address, token.String(), false))
+	require.Equal(t, int32(1), calls.Load())
+
+	// A token for another constituent must not silently reuse the saved association.
+	renamed := token
+	renamed.ClientName = "dpu1"
+	err := join(stateDir, address, renamed.String(), false)
+	require.ErrorContains(t, err, "already paired")
+	require.Equal(t, int32(1), calls.Load())
+
+	// A token whose host certificate differs requires an explicit re-pair.
+	repinned := token
+	repinned.Fingerprint = strings.Repeat("0", 64)
+	err = join(stateDir, address, repinned.String(), false)
+	require.ErrorContains(t, err, "--force")
+	require.Equal(t, int32(1), calls.Load())
+
+	// Forcing the join re-pairs through the token's host even when the state matches.
+	require.NoError(t, join(stateDir, address, token.String(), true))
+	require.Equal(t, int32(2), calls.Load())
+
+	_, err = os.Stat(filepath.Join(stateDir, stateFileName))
+	require.NoError(t, err)
+}
+
+func TestJoinTriesTokenAddressesInOrder(t *testing.T) {
+	stateDir := t.TempDir()
+	address := allocateAddress(t)
+
+	wrongCert, wrongKey, err := shared.GenerateMemCert(false, shared.CertOptions{})
+	require.NoError(t, err)
+	wrongPair, err := tls.X509KeyPair(wrongCert, wrongKey)
+	require.NoError(t, err)
+
+	var wrongCalls atomic.Int32
+	wrong := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		wrongCalls.Add(1)
+	}))
+	wrong.TLS = &tls.Config{Certificates: []tls.Certificate{wrongPair}, ClientAuth: tls.RequireAnyClientCert}
+	wrong.StartTLS()
+	defer wrong.Close()
+
+	var calls atomic.Int32
+	host := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"type":"sync","status":"Success","status_code":201,"metadata":null}`)
+	}))
+	host.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert}
+	host.StartTLS()
+	defer host.Close()
+
+	// The first address answers with another certificate and the second with the
+	// token's certificate, so the agent must fall through to the second one.
+	unreachable := allocateAddress(t)
+	token := api.CertificateAddToken{
+		ClientName:  "dpu0",
+		Type:        api.IdentityTypeCertificateConstituent,
+		Addresses:   []string{unreachable, wrong.Listener.Addr().String(), host.Listener.Addr().String()},
+		Fingerprint: fmt.Sprintf("%x", sha256.Sum256(host.Certificate().Raw)),
+		Secret:      "join-secret",
+		ExpiresAt:   time.Now().Add(time.Hour),
+	}
+
+	require.NoError(t, join(stateDir, address, token.String(), false))
+	require.Zero(t, wrongCalls.Load())
+	require.Equal(t, int32(1), calls.Load())
 }
 
 func TestJoinRejectsUnpinnedHost(t *testing.T) {
@@ -267,7 +360,7 @@ func TestJoinRejectsUnpinnedHost(t *testing.T) {
 		ExpiresAt:   time.Now().Add(time.Hour),
 	}
 
-	require.Error(t, join(stateDir, address, token.String()))
+	require.Error(t, join(stateDir, address, token.String(), false))
 	require.Zero(t, calls.Load())
 
 	_, err := os.Stat(filepath.Join(stateDir, stateFileName))
