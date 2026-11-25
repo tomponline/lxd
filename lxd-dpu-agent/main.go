@@ -32,27 +32,40 @@ func run(args []string) error {
 
 	remaining := flags.Args()
 	if len(remaining) == 0 {
+		address, err := resolveListenAddress(*stateDir, *listenAddress)
+		if err != nil {
+			return err
+		}
+
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 
-		return serve(ctx, *stateDir, *listenAddress)
+		return serve(ctx, *stateDir, address)
 	}
 
-	if remaining[0] != "join" {
+	switch remaining[0] {
+	case "init":
+		return runInit(*stateDir, *listenAddress, remaining[1:], os.Stdin)
+	case "join":
+		joinFlags := flag.NewFlagSet("join", flag.ContinueOnError)
+		force := joinFlags.Bool("force", false, "Re-pair even when the state directory already holds a matching or different association")
+
+		err = joinFlags.Parse(remaining[1:])
+		if err != nil {
+			return err
+		}
+
+		if joinFlags.NArg() != 1 {
+			return errors.New("Join requires a token")
+		}
+
+		address, err := resolveListenAddress(*stateDir, *listenAddress)
+		if err != nil {
+			return err
+		}
+
+		return join(*stateDir, address, joinFlags.Arg(0), *force)
+	default:
 		return fmt.Errorf("Unknown command %q", remaining[0])
 	}
-
-	joinFlags := flag.NewFlagSet("join", flag.ContinueOnError)
-	force := joinFlags.Bool("force", false, "Re-pair even when the state directory already holds a matching or different association")
-
-	err = joinFlags.Parse(remaining[1:])
-	if err != nil {
-		return err
-	}
-
-	if joinFlags.NArg() != 1 {
-		return errors.New("Join requires a token")
-	}
-
-	return join(*stateDir, *listenAddress, joinFlags.Arg(0), *force)
 }

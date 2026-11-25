@@ -35,6 +35,7 @@ import (
 
 const (
 	stateFileName   = "state.yaml"
+	configFileName  = "config.yaml"
 	identityDirName = "identity"
 	certFileName    = "agent.crt"
 	keyFileName     = "agent.key"
@@ -299,6 +300,36 @@ func validateListenAddress(address string) error {
 	}
 
 	return nil
+}
+
+// resolveListenAddress returns the address given on the command line, or the
+// one saved by init when no address was given.
+func resolveListenAddress(stateDir string, flagAddress string) (string, error) {
+	if flagAddress != "" {
+		return flagAddress, nil
+	}
+
+	data, err := os.ReadFile(filepath.Join(stateDir, configFileName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("No listen address configured, run init first")
+		}
+
+		return "", fmt.Errorf("Failed reading agent configuration: %w", err)
+	}
+
+	config := &agentConfig{}
+	err = yaml.Unmarshal(data, config)
+	if err != nil {
+		return "", fmt.Errorf("Failed parsing agent configuration: %w", err)
+	}
+
+	address := config.Config[listenAddressKey]
+	if address == "" {
+		return "", errors.New("No listen address configured, run init first")
+	}
+
+	return address, nil
 }
 
 func certificateFingerprint(cert *x509.Certificate) string {
