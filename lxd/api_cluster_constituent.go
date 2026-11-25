@@ -14,12 +14,14 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
 	"github.com/google/uuid"
 
 	"github.com/canonical/lxd/lxd/auth"
+	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/db"
 	dbCluster "github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/operationtype"
@@ -31,6 +33,7 @@ import (
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
+	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/validate"
 )
 
@@ -115,6 +118,7 @@ func constituentsGet(d *Daemon, r *http.Request) response.Response {
 	recursion, _ := util.IsRecursionRequest(r)
 	urls := []string{}
 	constituents := []api.ConstituentInfo{}
+	remote := []constituentRemoteState{}
 	err := d.State().DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		rows, err := dbCluster.GetConstituents(ctx, tx.Tx())
 		if err != nil {
@@ -167,6 +171,12 @@ func constituentsGet(d *Daemon, r *http.Request) response.Response {
 					Reachable: trusted && row.MemberID == localMemberID && d.constituentReachable(row),
 				},
 			})
+			if row.MemberID != localMemberID {
+				member, ok := membersByID[row.MemberID]
+				if ok {
+					remote = append(remote, constituentRemoteState{index: len(constituents) - 1, member: member, name: row.Name})
+				}
+			}
 		}
 
 		return nil
@@ -179,7 +189,69 @@ func constituentsGet(d *Daemon, r *http.Request) response.Response {
 		return response.SyncResponse(true, urls)
 	}
 
+	// Probe results are cached on the constituent's owning member, so fetch the
+	// state of remotely owned constituents from their owner, in parallel.
+	fetches := make(map[int64][]constituentRemoteState)
+	for _, item := range remote {
+		fetches[item.member.ID] = append(fetches[item.member.ID], item)
+	}
+
+	s := d.State()
+	offlineThreshold := time.Duration(0)
+	if s.GlobalConfig != nil {
+		offlineThreshold = s.GlobalConfig.OfflineThreshold()
+	}
+
+	var wg sync.WaitGroup
+	for _, group := range fetches {
+		wg.Add(1)
+
+		go func(group []constituentRemoteState) {
+			defer wg.Done()
+
+			member := group[0].member
+
+			// A member that cannot be reached cannot have answered health
+			// checks either, so its constituents stay unreachable.
+			if member.IsOffline(offlineThreshold) {
+				logger.Warn("Skipping constituent state of offline member", logger.Ctx{"member": member.Name})
+
+				return
+			}
+
+			client, err := cluster.Connect(r.Context(), member.Address, s.Endpoints.NetworkCert(), s.ServerCert(), false)
+			if err != nil {
+				logger.Warn("Failed connecting to constituent owner", logger.Ctx{"member": member.Name, "err": err})
+
+				return
+			}
+
+			defer client.Disconnect()
+
+			for _, item := range group {
+				state, _, err := client.GetClusterConstituentState(item.name)
+				if err != nil {
+					logger.Warn("Failed getting constituent state from owning member", logger.Ctx{"constituent": item.name, "member": member.Name, "err": err})
+
+					continue
+				}
+
+				constituents[item.index].State = *state
+			}
+		}(group)
+	}
+
+	wg.Wait()
+
 	return response.SyncResponse(true, constituents)
+}
+
+// constituentRemoteState names a remotely owned constituent whose state must be
+// fetched from the member that owns it.
+type constituentRemoteState struct {
+	index  int
+	member db.NodeInfo
+	name   string
 }
 
 func constituentToAPI(row dbCluster.ConstituentRow, member string, config map[string]string) api.Constituent {
@@ -271,28 +343,24 @@ func constituentGet(d *Daemon, r *http.Request) response.Response {
 func constituentStateGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
-	var row *dbCluster.ConstituentRow
 	var owner string
 	var state api.ConstituentState
 	local := false
 	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-		var err error
-		row, err = dbCluster.GetConstituent(ctx, tx.Tx(), r.PathValue("name"))
+		row, err := dbCluster.GetConstituent(ctx, tx.Tx(), r.PathValue("name"))
 		if err != nil {
+			return err
+		}
+
+		// Reachability is only known on the owning member, so do not compute
+		// the state when the request is about to be forwarded to its owner.
+		local = row.MemberID == tx.GetNodeID()
+		if !local {
+			owner, err = dbCluster.GetNodeName(ctx, tx.Tx(), row.MemberID)
 			return err
 		}
 
 		state, err = d.constituentState(ctx, tx, *row)
-		if err != nil {
-			return err
-		}
-
-		local = row.MemberID == tx.GetNodeID()
-		if local {
-			return nil
-		}
-
-		owner, err = dbCluster.GetNodeName(ctx, tx.Tx(), row.MemberID)
 		return err
 	})
 	if err != nil {
@@ -756,14 +824,34 @@ func constituentAccept(d *Daemon, r *http.Request) response.Response {
 	return response.SyncResponseLocation(true, nil, entity.ConstituentURL(token.ClientName).String())
 }
 
+// probeConstituent probes the agent at address over a fresh connection,
+// authenticating with host and pinning leaf as the trust anchor.
 func probeConstituent(ctx context.Context, address string, host tls.Certificate, leaf *x509.Certificate) (*api.DPUAgentStatus, error) {
-	host.Certificate = host.Certificate[:1]
-	// The pinned leaf is the trust anchor; names, CAs and other certificates in the chain are not.
-	transport := &http.Transport{TLSClientConfig: &tls.Config{
+	transport := newAgentTransport(func() (tls.Certificate, error) {
+		return host, nil
+	}, leaf)
+
+	defer transport.CloseIdleConnections()
+
+	return probeConstituentStatus(ctx, address, transport)
+}
+
+// newAgentTransport returns a transport that authenticates to the agent with the
+// host key pair returned by hostFn and pins the agent leaf certificate as the
+// trust anchor; names, CAs and other certificates in the chain are not.
+func newAgentTransport(hostFn func() (tls.Certificate, error), leaf *x509.Certificate) *http.Transport {
+	return &http.Transport{TLSClientConfig: &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true,
 		GetClientCertificate: func(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return &host, nil
+			pair, err := hostFn()
+			if err != nil {
+				return nil, err
+			}
+
+			pair.Certificate = pair.Certificate[:1]
+
+			return &pair, nil
 		},
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 || !bytes.Equal(cs.PeerCertificates[0].Raw, leaf.Raw) {
@@ -773,7 +861,11 @@ func probeConstituent(ctx context.Context, address string, host tls.Certificate,
 			return certificateValidate(nil, cs.PeerCertificates[0])
 		},
 	}}
-	defer transport.CloseIdleConnections()
+}
+
+// probeConstituentStatus fetches GET /1.0 from an agent over the given transport
+// and validates the response envelope.
+func probeConstituentStatus(ctx context.Context, address string, transport http.RoundTripper) (*api.DPUAgentStatus, error) {
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   5 * time.Second,

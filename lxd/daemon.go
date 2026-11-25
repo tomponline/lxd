@@ -176,6 +176,8 @@ type Daemon struct {
 	// Cached health checks for the constituents owned by this member.
 	constituentHealthMu      sync.Mutex
 	constituentHealthResults map[string]constituentHealthResult
+	constituentHealthQueue   time.Duration
+	constituentProbeConns    map[string]constituentProbeConn
 }
 
 // DaemonConfig holds configuration values for Daemon.
