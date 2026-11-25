@@ -39,10 +39,11 @@ type ovnNet interface {
 	network.Network
 
 	InstanceDevicePortValidateExternalRoutes(deviceInstance instance.Instance, deviceName string, externalRoutes []*net.IPNet) error
+	InstanceDevicePortValidateUseByForward(deviceInstance instance.Instance, deviceName string) error
 	InstanceDevicePortValidateUseByLoadBalancer(deviceInstance instance.Instance) error
 	InstanceDevicePortAdd(opts *network.OVNInstanceNICSetupOpts, securityACLsRemove []string) (openvswitch.OVNSwitchPort, error)
 	InstanceDevicePortStart(deviceInstance instance.Instance) error
-	InstanceDevicePortRemove(opts *network.OVNInstanceNICSetupOpts) error
+	InstanceDevicePortRemove(instanceID int, opts *network.OVNInstanceNICSetupOpts) error
 	InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]net.IP, error)
 }
 
@@ -902,7 +903,7 @@ func (d *nicOVN) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
 
 		// Remove the port only when IP addresses have changed.
 		if ipv4Changed || ipv6Changed {
-			err = d.network.InstanceDevicePortRemove(nicSetupOpts)
+			err = d.network.InstanceDevicePortRemove(d.inst.ID(), nicSetupOpts)
 			if err != nil {
 				return fmt.Errorf("Failed removing old instance device port config: %w", err)
 			}
@@ -1142,6 +1143,11 @@ func (d *nicOVN) postStop() error {
 
 // PreRemoveCheck indicates if the device is available for removal.
 func (d *nicOVN) PreRemoveCheck() error {
+	err := d.network.InstanceDevicePortValidateUseByForward(d.inst, d.name)
+	if err != nil {
+		return err
+	}
+
 	// Check if this device is referenced by any load balancer pool on this network.
 	// Reject removal if so, as the instance must be removed from the pool first.
 	return d.network.InstanceDevicePortValidateUseByLoadBalancer(d.inst)
@@ -1171,7 +1177,7 @@ func (d *nicOVN) Remove() error {
 		DNSName:      d.inst.Name(),
 	}
 
-	err := d.network.InstanceDevicePortRemove(nicSetupOpts)
+	err := d.network.InstanceDevicePortRemove(d.inst.ID(), nicSetupOpts)
 	if err != nil {
 		return fmt.Errorf("Failed removing instance device port: %w", err)
 	}

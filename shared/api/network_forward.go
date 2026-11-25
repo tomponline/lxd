@@ -131,6 +131,22 @@ func (f *NetworkForwardsPost) Normalise() {
 	f.NetworkForwardPut.Normalise()
 }
 
+// lxdmeta:generate(entities=network-forward; group=forward-config; key=target_instance)
+// The instance must be in the network's project.
+// Set this key together with `target_device` for OVN network forwards.
+// ---
+//  type: string
+//  required: no
+//  shortdesc: Instance to forward the whole listen address to
+
+// lxdmeta:generate(entities=network-forward; group=forward-config; key=target_device)
+// The device must be a NIC connected to the network.
+// Set this key together with `target_instance` for OVN network forwards.
+// ---
+//  type: string
+//  required: no
+//  shortdesc: Target instance NIC device
+
 // NetworkForwardPut represents the modifiable fields of a LXD network address forward
 //
 // swagger:model
@@ -149,14 +165,17 @@ type NetworkForwardPut struct {
 	Description string `json:"description" yaml:"description"`
 
 	// lxdmeta:generate(entities=network-forward; group=forward-properties; key=config)
-	// The only supported keys are `target_address` and `user.*` custom keys.
+	// The supported keys are `target_address`, `target_instance`, `target_device`, and `user.*` custom keys.
 	//
 	// The `target_address` key is for the default target address of the network forward.
 	// It must be an IP address within the subnet of the network the forward belongs to.
+	//
+	// For OVN networks, `target_instance` and `target_device` target the whole listen address at an instance NIC.
+	// They must be set together and cannot be combined with `target_address` or port specifications.
 	// ---
 	//  type: string set
 	//  required: no
-	//  shortdesc: User-provided free-form key/value pairs
+	//  shortdesc: Network forward configuration
 
 	// Forward configuration map (refer to doc/network-forwards.md)
 	// Example: {"user.mykey": "foo","target_address": "198.51.100.99"}

@@ -1657,6 +1657,342 @@ test_network_ovn() {
   unset_ovn_configuration
 }
 
+test_network_ovn_forward_nat() {
+  if ! ovn_enabled; then
+    export TEST_UNMET_REQUIREMENT="OVN not configured"
+    return
+  fi
+
+  ensure_import_testimage
+  setup_ovn
+
+  local uplink="nat-uplink$$" network="nat-ovn$$" bridge="natbr$$" dummy="natup$$"
+  local profile="nat-profile$$" project="nat-project$$" shared_project="nat-shared$$" pool="nat-pool$$"
+  local listen4="192.0.2.10" listen6="2001:db8:1::10"
+  local address4="10.42.0.10" address6="fd42:4242:4242:1515::10"
+  local network_id router uuid port mac port2 mac2 ephemeral_uuid ephemeral_port ephemeral_mac nat_uuid lb_uuid mode anycast expected_port expected_mac family address config expected_error delete_uuid delete_port delete_mac
+  local -a config_args
+
+  expect_forward_nat_failure() {
+    local expected_error="${1}" output
+    shift
+
+    if output="$("$@" 2>&1)"; then
+      printf 'ERROR: Command unexpectedly succeeded: %s\n%s\n' "$*" "${output}" >&2
+      exit 1
+    fi
+
+    if ! grep -F -- "${expected_error}" <<< "${output}" >/dev/null; then
+      printf 'ERROR: Expected failure containing "%s" from: %s\nActual output:\n%s\n' "${expected_error}" "$*" "${output}" >&2
+      exit 1
+    fi
+
+    printf '%s\n' "${output}"
+  }
+
+  assert_forward_nat() {
+    local rules rule_uuid
+    rules="$(ovn-nbctl --format=json --columns=type,logical_ip,logical_port,external_mac,options,_uuid find nat "external_ip=\"${1}\"")"
+    if ! jq --exit-status --arg ip "${2}" --arg port "${3}" --arg mac "${4}" '
+        def scalar: if type == "array" and .[0] == "set" then .[1][0] // "" else . end;
+        .data | length == 1 and
+          .[0][0] == "dnat_and_snat" and .[0][1] == $ip and
+          (.[0][2] | scalar) == $port and (.[0][3] | scalar) == $mac and
+          (.[0][4][1] | all(.[]; .[0] != "stateless" or .[1] == "false"))' <<< "${rules}"; then
+      echo "ERROR: Unexpected NAT state for ${1} (IP ${2}, port ${3}, MAC ${4}): ${rules}" >&2
+      exit 1
+    fi
+
+    rule_uuid="$(jq --raw-output --exit-status '.data[0][5][1]' <<< "${rules}")"
+    ovn-nbctl get logical_router "${router}" nat | grep -wF "${rule_uuid}"
+  }
+
+  assert_forward_nat_absent() {
+    ovn-nbctl --format=json --columns=external_ip find nat "external_ip=\"${1}\"" |
+      jq --exit-status '.data | length == 0'
+  }
+
+  assert_forward_nat_inactive() {
+    lxc query "/1.0/networks/${network}/forwards/${1}" |
+      jq --exit-status --arg listen "${1}" '
+        .listen_address == $listen and
+        (.config.target_instance // "") == "" and
+        (.config.target_device // "") == "" and
+        ((.ports // []) | length == 0)'
+  }
+
+  assert_forward_nat_lb_count() {
+    ovn-nbctl --format=json --columns=name list load_balancer |
+      jq --exit-status --arg prefix "lxd-net${network_id}-lb-${listen4}-" --argjson count "${1}" '
+        [.data[] | select(.[0] | startswith($prefix))] | length == $count'
+  }
+
+  sub_test "Set up dual-stack OVN forward targets, including a profile NIC"
+  ip link add "${dummy}" type dummy
+  lxc network create "${uplink}" --type=physical parent="${dummy}" \
+    ipv4.gateway=192.0.2.1/24 ipv4.routes=192.0.2.0/24,10.42.0.0/24,10.43.0.0/24 ipv4.ovn.ranges=192.0.2.200-192.0.2.220 \
+    ipv6.gateway=2001:db8:1::1/64 ipv6.routes=2001:db8:1::/64,fd42:4242:4242:1515::/64 ipv6.ovn.ranges=2001:db8:1::200-2001:db8:1::220
+  lxc network create "${network}" --type=ovn network="${uplink}" \
+    ipv4.address=10.42.0.1/24 ipv4.nat=true \
+    ipv6.address=fd42:4242:4242:1515::1/64 ipv6.nat=true ipv6.dhcp.stateful=true
+  lxc network create "${bridge}" ipv4.address=198.51.100.1/24 ipv6.address=none
+  lxc profile create "${profile}"
+  lxc profile device add "${profile}" eth0 nic network="${network}" ipv4.address="${address4}" ipv6.address="${address6}"
+  lxc launch testimage nat-c1 -p default -p "${profile}"
+  lxc launch testimage nat-c2 --network "${network}" -d eth0,ipv4.address=10.42.0.11 -d eth0,ipv6.address=fd42:4242:4242:1515::11
+  lxc config device add nat-c1 other nic network="${bridge}"
+  lxc init testimage nat-ephemeral --network "${network}" -d eth0,ipv4.address=10.42.0.15
+  lxc project create "${shared_project}" -c features.networks=false -c features.images=false -c features.profiles=false
+  lxc init testimage nat-project-only --project "${shared_project}" --network "${network}"
+
+  network_id="$(lxd sql global --format csv "SELECT id FROM networks WHERE name = '${network}'")"
+  router="lxd-net${network_id}-lr"
+  uuid="$(lxc config get nat-c1 volatile.uuid)"
+  port="lxd-net${network_id}-instance-${uuid}-eth0"
+  mac="$(lxc config get nat-c1 volatile.eth0.hwaddr)"
+  uuid="$(lxc config get nat-c2 volatile.uuid)"
+  port2="lxd-net${network_id}-instance-${uuid}-eth0"
+  mac2="$(lxc config get nat-c2 volatile.eth0.hwaddr)"
+
+  sub_test "Reject invalid NAT-mode targets and mixed forward modes"
+  for config in \
+    'Both target_instance and target_device must be set|target_instance=nat-c1' \
+    'Both target_instance and target_device must be set|target_device=eth0' \
+    "Instance-targeted forwards cannot use target_address or port specifications|target_instance=nat-c1 target_device=eth0 target_address=${address4}" \
+    'Instance "nat-missing" does not exist in project "default"|target_instance=nat-missing target_device=eth0' \
+    'Instance "nat-project-only" does not exist in project "default"|target_instance=nat-project-only target_device=eth0' \
+    'Device "missing" is not a NIC connected to network|target_instance=nat-c1 target_device=missing' \
+    'Device "root" is not a NIC connected to network|target_instance=nat-c1 target_device=root' \
+    'Device "other" is not a NIC connected to network|target_instance=nat-c1 target_device=other'; do
+    IFS='|' read -r expected_error config <<< "${config}"
+    read -r -a config_args <<< "${config}"
+    expect_forward_nat_failure "${expected_error}" lxc network forward create "${network}" "${listen4}" "${config_args[@]}"
+  done
+
+  sub_test "Allow targeting ephemeral instances and preserve forwards on deletion"
+  ephemeral_uuid="$(lxc config get nat-ephemeral volatile.uuid)"
+  ephemeral_port="lxd-net${network_id}-instance-${ephemeral_uuid}-eth0"
+  lxc start nat-ephemeral
+  ephemeral_mac="$(lxc config get nat-ephemeral volatile.eth0.hwaddr)"
+  lxc network forward create "${network}" 192.0.2.15 target_instance=nat-ephemeral target_device=eth0
+  assert_forward_nat 192.0.2.15 10.42.0.15 "${ephemeral_port}" "${ephemeral_mac}"
+  lxc config set nat-ephemeral ephemeral=true --property
+  lxc network forward delete "${network}" 192.0.2.15
+  lxc network forward create "${network}" 192.0.2.15 target_instance=nat-ephemeral target_device=eth0
+  assert_forward_nat 192.0.2.15 10.42.0.15 "${ephemeral_port}" "${ephemeral_mac}"
+  lxc query "/1.0/networks/${network}/forwards/192.0.2.15" |
+    jq --exit-status '.config.target_instance == "nat-ephemeral" and .config.target_device == "eth0"'
+  lxc stop nat-ephemeral
+  assert_forward_nat_inactive 192.0.2.15
+  assert_forward_nat_absent 192.0.2.15
+  lxc network forward delete "${network}" 192.0.2.15
+
+  expect_forward_nat_failure 'Invalid option "target_' \
+    lxc network forward create "${bridge}" 198.51.100.10 target_instance=nat-c1 target_device=eth0
+  expect_forward_nat_failure "Project \"${shared_project}\" requires features.networks=true" \
+    lxc network forward create "${network}" "${listen4}" target_instance=nat-c1 target_device=eth0 --project "${shared_project}"
+  expect_forward_nat_failure 'Uplink network does not contain "198.51.100.10/32" in its routes' \
+    lxc network forward create "${network}" 198.51.100.10 target_instance=nat-c1 target_device=eth0
+  expect_forward_nat_failure 'Instance-targeted forwards cannot use target_address or port specifications' \
+    lxc network forward create "${network}" "${listen4}" target_instance=nat-c1 target_device=eth0 <<EOF
+ports:
+- protocol: tcp
+  listen_port: "80"
+  target_address: "${address4}"
+  target_port: "80"
+EOF
+
+  for family in ipv4 ipv6; do
+    address="${listen4}"
+    if [ "${family}" = "ipv6" ]; then
+      address="${listen6}"
+    fi
+
+    lxc network set "${network}" "${family}.nat=false"
+    expect_forward_nat_failure "requires ${family}.nat=true for instance-targeted forwards" \
+      lxc network forward create "${network}" "${address}" target_instance=nat-c1 target_device=eth0
+    lxc network set "${network}" "${family}.nat=true"
+    address="$(lxc network get "${network}" "volatile.network.${family}.address")"
+    [ -n "${address}" ]
+    expect_forward_nat_failure 'Listen address cannot be the network uplink address for an instance-targeted forward' \
+      lxc network forward create "${network}" "${address}" target_instance=nat-c1 target_device=eth0
+  done
+
+  expect_forward_nat_failure 'Listen address cannot be within the network subnet for an instance-targeted forward' \
+    lxc network forward create "${network}" 10.42.0.50 target_instance=nat-c1 target_device=eth0
+  expect_forward_nat_failure 'Listen address cannot be within the network subnet for an instance-targeted forward' \
+    lxc network forward create "${network}" fd42:4242:4242:1515::50 target_instance=nat-c1 target_device=eth0
+  assert_forward_nat_absent "${listen4}"
+
+  sub_test "Create and retarget stateful, distributed IPv4 and IPv6 NAT rules"
+  lxc network forward create "${network}" "${listen4}" target_instance=nat-c1 target_device=eth0
+  lxc network forward create "${network}" "${listen6}" target_instance=nat-c1 target_device=eth0
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+  ovn-nbctl lr-nat-list "${router}" | grep -wF "${listen4}"
+  ovn-nbctl lr-nat-list "${router}" | grep -wF "${listen6}"
+  assert_forward_nat_lb_count 0
+  nat_uuid="$(ovn-nbctl --format=csv --no-headings --data=bare --columns=_uuid find nat "external_ip=\"${listen4}\"")"
+
+  lxc network forward set "${network}" "${listen4}" target_instance=nat-c2
+  assert_forward_nat "${listen4}" 10.42.0.11 "${port2}" "${mac2}"
+  [ "$(ovn-nbctl --format=csv --no-headings --data=bare --columns=_uuid find nat "external_ip=\"${listen4}\"")" = "${nat_uuid}" ]
+  lxc network forward set "${network}" "${listen4}" target_instance=nat-c1
+  lxc network forward set "${network}" "${listen4}" description="NAT forward" --property
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+
+  expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv4' \
+    lxc network forward create "${network}" 192.0.2.11 target_instance=nat-c1 target_device=eth0
+  expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv6' \
+    lxc network forward create "${network}" 2001:db8:1::11 target_instance=nat-c1 target_device=eth0
+  expect_forward_nat_failure "Listen address \"${listen4}\" overlaps with another network or NIC" \
+    lxc network forward create "${network}" "${listen4}"
+  expect_forward_nat_failure "Listen address \"${listen4}\" overlaps with another network or NIC" \
+    lxc network load-balancer create "${network}" "${listen4}"
+  expect_forward_nat_failure 'Instance-targeted forwards cannot use target_address or port specifications' \
+    lxc network forward port add "${network}" "${listen4}" tcp 80 "${address4}" 80
+  expect_forward_nat_failure 'Instance-targeted forwards cannot use target_address or port specifications' \
+    lxc network forward set "${network}" "${listen4}" target_address="${address4}"
+  expect_forward_nat_failure 'Both target_instance and target_device must be set' \
+    lxc network forward set "${network}" "${listen4}" target_device=
+  expect_forward_nat_failure "Cannot disable \"ipv4.nat\" while instance-targeted network forward \"${listen4}\" exists" \
+    lxc network set "${network}" ipv4.nat=false
+  expect_forward_nat_failure "Cannot disable \"ipv6.nat\" while instance-targeted network forward \"${listen6}\" exists" \
+    lxc network set "${network}" ipv6.nat=false
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+
+  sub_test "Switch between LB and NAT modes without retaining the old OVN object"
+  lxc network forward set "${network}" "${listen4}" target_instance= target_device= target_address="${address4}"
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat_lb_count 1
+  lb_uuid="$(ovn-nbctl --format=csv --no-headings --data=bare --columns=_uuid find load_balancer "name=\"lxd-net${network_id}-lb-${listen4}-tcp\"")"
+  [ -n "${lb_uuid}" ]
+  ovn-nbctl --format=json --columns=vips list load_balancer "${lb_uuid}" |
+    jq --exit-status --arg listen "${listen4}" --arg target "${address4}" '.data[0][0] == ["map", [[$listen, $target]]]'
+  ovn-nbctl get logical_router "${router}" load_balancer | grep -wF "${lb_uuid}"
+  ovn-nbctl get logical_switch "lxd-net${network_id}-ls-int" load_balancer | grep -wF "${lb_uuid}"
+  lxc network forward set "${network}" "${listen4}" target_address= target_instance=nat-c1 target_device=eth0
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+  assert_forward_nat_lb_count 0
+
+  sub_test "Preserve forwards across ingress changes and reject overlapping external routes"
+  lxc config device set nat-c2 eth0 ipv4.routes.external=192.0.2.50/32 ipv6.routes.external=2001:db8:1::50/128
+  for mode in routed l2proxy; do
+    anycast=false
+    expected_port="${port2}"
+    expected_mac="${mac2}"
+    if [ "${mode}" = "routed" ]; then
+      anycast=true
+      expected_port=""
+      expected_mac=""
+    fi
+
+    lxc network set "${uplink}" ovn.ingress_mode="${mode}" ipv4.routes.anycast="${anycast}" ipv6.routes.anycast="${anycast}"
+    ovn-nbctl --format=json --columns=type,logical_ip find nat "external_ip=\"${listen4}\"" |
+      jq --exit-status --arg ip "${address4}" '.data == [["dnat_and_snat", $ip]]'
+    ovn-nbctl --format=json --columns=type,logical_ip find nat "external_ip=\"${listen6}\"" |
+      jq --exit-status --arg ip "${address6}" '.data == [["dnat_and_snat", $ip]]'
+    expect_forward_nat_failure "External route \"${listen4}/32\" overlaps with an instance-targeted network forward" \
+      lxc config device set nat-c2 eth0 "ipv4.routes.external=${listen4}/32"
+    expect_forward_nat_failure "External route \"${listen6}/128\" overlaps with an instance-targeted network forward" \
+      lxc config device set nat-c2 eth0 "ipv6.routes.external=${listen6}/128"
+
+    lxc network forward create "${network}" 192.0.2.20 target_instance=nat-c2 target_device=eth0
+    lxc network forward create "${network}" 2001:db8:1::20 target_instance=nat-c2 target_device=eth0
+    assert_forward_nat 192.0.2.20 10.42.0.11 "${expected_port}" "${expected_mac}"
+    assert_forward_nat 2001:db8:1::20 fd42:4242:4242:1515::11 "${expected_port}" "${expected_mac}"
+    lxc network forward delete "${network}" 192.0.2.20
+    lxc network forward delete "${network}" 2001:db8:1::20
+    assert_forward_nat_absent 192.0.2.20
+    assert_forward_nat_absent 2001:db8:1::20
+  done
+
+  sub_test "Protect targeted NICs while permitting rename and copy-based moves"
+  expect_forward_nat_failure 'Instance "nat-c1" device "eth0" is targeted by network forward' \
+    lxc profile device remove "${profile}" eth0
+  # Profile changes are saved even when applying them to an instance fails.
+  lxc profile device add "${profile}" eth0 nic network="${network}" ipv4.address="${address4}" ipv6.address="${address6}"
+  lxc network forward create "${network}" 192.0.2.20 target_instance=nat-c2 target_device=eth0
+  expect_forward_nat_failure 'Instance "nat-c2" device "eth0" is targeted by network forward' \
+    lxc config device remove nat-c2 eth0
+  assert_forward_nat 192.0.2.20 10.42.0.11 "${port2}" "${mac2}"
+  lxc network forward delete "${network}" 192.0.2.20
+  lxc config device remove nat-c2 eth0
+  lxc stop nat-c1 --force
+  lxc move nat-c1 nat-renamed
+  lxc query "/1.0/networks/${network}/forwards/${listen4}" |
+    jq --exit-status '.config.target_instance == "nat-renamed" and .config.target_device == "eth0"'
+  [ "$(lxc network forward list "${network}" --columns i --format csv | sort -u)" = "nat-renamed/eth0" ]
+  lxc storage create "${pool}" dir
+  lxc move nat-renamed --storage "${pool}"
+  assert_forward_nat_inactive "${listen4}"
+  assert_forward_nat_inactive "${listen6}"
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat_absent "${listen6}"
+  lxc delete nat-renamed --force
+
+  lxc launch testimage nat-project-move -p default -p "${profile}"
+  delete_uuid="$(lxc config get nat-project-move volatile.uuid)"
+  delete_port="lxd-net${network_id}-instance-${delete_uuid}-eth0"
+  delete_mac="$(lxc config get nat-project-move volatile.eth0.hwaddr)"
+  lxc network forward create "${network}" 192.0.2.21 target_instance=nat-project-move target_device=eth0
+  assert_forward_nat 192.0.2.21 "${address4}" "${delete_port}" "${delete_mac}"
+  lxc stop nat-project-move --force
+  lxc move nat-project-move nat-project-moved --target-project "${shared_project}"
+  assert_forward_nat_inactive 192.0.2.21
+  assert_forward_nat_absent 192.0.2.21
+  lxc delete nat-project-moved --project "${shared_project}" --force
+
+  lxc launch testimage nat-delete -p default -p "${profile}"
+  delete_uuid="$(lxc config get nat-delete volatile.uuid)"
+  delete_port="lxd-net${network_id}-instance-${delete_uuid}-eth0"
+  delete_mac="$(lxc config get nat-delete volatile.eth0.hwaddr)"
+  lxc network forward create "${network}" 192.0.2.22 target_instance=nat-delete target_device=eth0
+  assert_forward_nat 192.0.2.22 "${address4}" "${delete_port}" "${delete_mac}"
+  lxc delete nat-delete --force
+  assert_forward_nat_inactive 192.0.2.22
+  assert_forward_nat_absent 192.0.2.22
+
+  sub_test "Delete NAT forwards and release instance and NIC protection"
+  lxc network forward delete "${network}" "${listen4}"
+  lxc network forward delete "${network}" "${listen6}"
+  lxc network forward delete "${network}" 192.0.2.21
+  lxc network forward delete "${network}" 192.0.2.22
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat_absent "${listen6}"
+  lxc profile device remove "${profile}" eth0
+  lxc delete nat-c2 --force
+  lxc delete nat-project-only --project "${shared_project}"
+  lxc project delete "${shared_project}"
+  lxc storage delete "${pool}"
+  lxc profile delete "${profile}"
+
+  sub_test "Enforce uplink quotas and remove NAT forwards during forced project deletion"
+  lxc project create "${project}" -c features.networks=true -c features.images=false -c features.profiles=true
+  lxc network create "${network}" --project "${project}" --type=ovn network="${uplink}" \
+    ipv4.address=10.43.0.1/24 ipv4.nat=true ipv6.address=none
+  lxc launch testimage nat-project-c1 --project "${project}" --network "${network}" \
+    --storage "$(lxc profile device get default root pool)" -d eth0,ipv4.address=10.43.0.10
+  lxc project set "${project}" "limits.networks.uplink_ips.ipv4.${uplink}=1"
+  expect_forward_nat_failure "Project quota for uplink IPs on network \"${uplink}\" is exhausted" \
+    lxc network forward create "${network}" 192.0.2.30 --project "${project}" target_instance=nat-project-c1 target_device=eth0
+  lxc project set "${project}" "limits.networks.uplink_ips.ipv4.${uplink}=2"
+  lxc network forward create "${network}" 192.0.2.30 --project "${project}" target_instance=nat-project-c1 target_device=eth0
+  ovn-nbctl --format=json --columns=type,logical_ip find nat 'external_ip="192.0.2.30"' |
+    jq --exit-status '.data == [["dnat_and_snat", "10.43.0.10"]]'
+  lxc project delete "${project}" --force
+  lxc project list --format=json | jq --exit-status --arg project "${project}" 'all(.[]; .name != $project)'
+  assert_forward_nat_absent 192.0.2.30
+
+  lxc network delete "${network}"
+  lxc network delete "${bridge}"
+  lxc network delete "${uplink}"
+  ip link delete "${dummy}"
+  unset_ovn_configuration
+  unset -f expect_forward_nat_failure assert_forward_nat assert_forward_nat_absent assert_forward_nat_lb_count
+}
+
 wait_for_pool_status() {
   network="${1}"
   load_balancer_ip="${2}"

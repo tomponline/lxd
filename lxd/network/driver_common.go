@@ -1069,12 +1069,26 @@ func (n *common) forwardValidate(listenAddress net.IP, forward api.NetworkForwar
 			continue
 		}
 
+		if n.netType == "ovn" && (k == "target_instance" || k == "target_device") {
+			continue
+		}
+
 		// User keys are not validated.
 		if config.IsUserConfig(k) {
 			continue
 		}
 
 		return nil, fmt.Errorf("Invalid option %q", k)
+	}
+
+	targetInstance := forward.Config["target_instance"]
+	targetDevice := forward.Config["target_device"]
+	if (targetInstance == "") != (targetDevice == "") {
+		return nil, errors.New("Both target_instance and target_device must be set")
+	}
+
+	if targetInstance != "" && (forward.Config["target_address"] != "" || len(forward.Ports) > 0) {
+		return nil, errors.New("Instance-targeted forwards cannot use target_address or port specifications")
 	}
 
 	// Validate default target address.

@@ -3490,6 +3490,47 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 		return nil // Nothing changed.
 	}
 
+	disabledNATKeys := []string{}
+	for _, key := range []string{"ipv4.nat", "ipv6.nat"} {
+		if slices.Contains(changedKeys, key) && shared.IsFalseOrEmpty(newNetwork.Config[key]) {
+			disabledNATKeys = append(disabledNATKeys, key)
+		}
+	}
+
+	if len(disabledNATKeys) > 0 {
+		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			forwards, err := tx.GetNetworkForwards(ctx, n.ID(), false)
+			if err != nil {
+				return fmt.Errorf("Failed loading network forwards: %w", err)
+			}
+
+			for _, forward := range forwards {
+				if forward.Config["target_instance"] == "" {
+					continue
+				}
+
+				listenIP := net.ParseIP(forward.ListenAddress)
+				if listenIP == nil {
+					return fmt.Errorf("Invalid network forward listen address %q", forward.ListenAddress)
+				}
+
+				key := "ipv4.nat"
+				if listenIP.To4() == nil {
+					key = "ipv6.nat"
+				}
+
+				if slices.Contains(disabledNATKeys, key) {
+					return api.StatusErrorf(http.StatusBadRequest, "Cannot disable %q while instance-targeted network forward %q exists", key, forward.ListenAddress)
+				}
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
 	// Check that the uplink volatile IPs haven't been removed incorrectly.
 	for _, keyPrefix := range []string{"ipv4", "ipv6"} {
 		networkAddrKey := keyPrefix + ".address"
@@ -3900,6 +3941,34 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.I
 		return err
 	}
 
+	var forwardIPs []net.IP
+	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return query.Scan(ctx, tx.Tx(), `
+SELECT networks_forwards.listen_address
+FROM networks_forwards
+JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+JOIN networks_config ON networks_config.network_id = networks_forwards.network_id
+WHERE networks_config.key = 'network' AND networks_config.value = ?
+`, func(scan func(dest ...any) error) error {
+			var listenAddress string
+			err := scan(&listenAddress)
+			if err != nil {
+				return err
+			}
+
+			ip := net.ParseIP(listenAddress)
+			if ip == nil {
+				return fmt.Errorf("Invalid network forward listen address %q", listenAddress)
+			}
+
+			forwardIPs = append(forwardIPs, ip)
+			return nil
+		}, n.config["network"])
+	})
+	if err != nil {
+		return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+	}
+
 	// Get project restricted routes.
 	projectRestrictedSubnets, err := n.projectRestrictedSubnets(p, n.config["network"])
 	if err != nil {
@@ -3916,6 +3985,10 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.I
 		err = n.validateExternalSubnet(uplinkRoutes, projectRestrictedSubnets, portExternalRoute)
 		if err != nil {
 			return err
+		}
+
+		if slices.ContainsFunc(forwardIPs, portExternalRoute.Contains) {
+			return fmt.Errorf("External route %q overlaps with an instance-targeted network forward", portExternalRoute.String())
 		}
 
 		// Relax overlap checks if the external route's protocol has anycast mode enabled on the uplink.
@@ -4551,7 +4624,7 @@ func (n *ovn) InstanceDevicePortIPs(instanceUUID string, deviceName string) ([]n
 // InstanceDevicePortRemove unregisters the NIC device in the OVN database by removing the DNS entry that should
 // have been created during InstanceDevicePortAdd(). If the DNS record exists at remove time then this indicates
 // the NIC device was successfully added and this function also clears any DHCP reservations for the NIC's IPs.
-func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
+func (n *ovn) InstanceDevicePortRemove(instanceID int, opts *OVNInstanceNICSetupOpts) error {
 	instancePortName := n.getInstanceDevicePortName(opts.InstanceUUID, opts.DeviceName)
 
 	client, err := openvswitch.NewOVN(n.state.GlobalConfig.NetworkOVNNorthboundConnection(), n.state.GlobalConfig.NetworkOVNSSL)
@@ -4583,15 +4656,34 @@ func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
 	}
 
 	var uplink *api.Network
-
+	var forwardListenAddresses []string
 	err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Load uplink network config.
+		var err error
 		_, uplink, _, err = tx.GetNetworkInAnyState(ctx, api.ProjectDefaultName, n.config["network"])
+		if err != nil {
+			return fmt.Errorf("Failed loading uplink network %q: %w", n.config["network"], err)
+		}
 
-		return err
+		forwardListenAddresses, err = tx.GetInstanceNetworkForwardListenAddresses(ctx, instanceID, opts.DeviceName)
+		if err != nil {
+			return fmt.Errorf("Failed loading instance-targeted network forwards: %w", err)
+		}
+
+		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("Failed loading uplink network %q: %w", n.config["network"], err)
+		return err
+	}
+
+	forwardIPs := make([]net.IP, 0, len(forwardListenAddresses))
+	for _, listenAddress := range forwardListenAddresses {
+		listenIP := net.ParseIP(listenAddress)
+		if listenIP == nil {
+			return fmt.Errorf("Invalid instance-targeted network forward listen address %q", listenAddress)
+		}
+
+		forwardIPs = append(forwardIPs, listenIP)
 	}
 
 	// Get DNS records.
@@ -4601,7 +4693,7 @@ func (n *ovn) InstanceDevicePortRemove(opts *OVNInstanceNICSetupOpts) error {
 	}
 
 	// Cleanup logical switch port and associated config.
-	err = client.LogicalSwitchPortCleanup(instancePortName, n.getIntSwitchName(), acl.OVNIntSwitchPortGroupName(n.ID()), dnsUUID)
+	err = client.LogicalSwitchPortCleanup(instancePortName, n.getIntSwitchName(), acl.OVNIntSwitchPortGroupName(n.ID()), dnsUUID, n.getRouterName(), forwardIPs)
 	if err != nil {
 		return err
 	}
@@ -4981,9 +5073,27 @@ func (n *ovn) handleDependencyChange(uplinkName string, uplinkConfig map[string]
 				return fmt.Errorf("Failed adding instance NIC ingress mode l2proxy rules: %w", err)
 			}
 		} else {
-			// Remove all DNAT_AND_SNAT rules if not using l2proxy ingress mode, as currently we only
-			// use DNAT_AND_SNAT rules for this feature so it is safe to do.
-			err = client.LogicalRouterDNATSNATDeleteAll(n.getRouterName())
+			var forwardIPs []net.IP
+			err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+				forwards, err := tx.GetNetworkForwards(ctx, n.ID(), false)
+				if err != nil {
+					return err
+				}
+
+				for _, forward := range forwards {
+					if forward.Config["target_instance"] != "" {
+						forwardIPs = append(forwardIPs, net.ParseIP(forward.ListenAddress))
+					}
+				}
+
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("Failed loading network forwards: %w", err)
+			}
+
+			// Remove NIC l2proxy rules without deleting NAT-mode forwards.
+			err = client.LogicalRouterDNATSNATDeleteAll(n.getRouterName(), forwardIPs...)
 			if err != nil {
 				return fmt.Errorf("Failed deleting instance NIC ingress mode l2proxy rules: %w", err)
 			}

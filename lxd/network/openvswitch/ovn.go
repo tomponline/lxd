@@ -462,8 +462,36 @@ func (o *OVN) LogicalRouterSNATAdd(routerName OVNRouter, intNet *net.IPNet, extI
 	return nil
 }
 
-// LogicalRouterDNATSNATDeleteAll deletes all DNAT_AND_SNAT rules from a logical router.
-func (o *OVN) LogicalRouterDNATSNATDeleteAll(routerName OVNRouter) error {
+// LogicalRouterDNATSNATDeleteAll deletes DNAT_AND_SNAT rules except those with an excluded external IP.
+func (o *OVN) LogicalRouterDNATSNATDeleteAll(routerName OVNRouter, except ...net.IP) error {
+	if len(except) > 0 {
+		natUUIDs, err := o.logicalRouterDNATSNATUUIDs(routerName)
+		if err != nil {
+			return err
+		}
+
+		args := []string{}
+		for externalIP, ids := range natUUIDs {
+			if slices.ContainsFunc(except, func(ip net.IP) bool { return ip.Equal(net.ParseIP(externalIP)) }) {
+				continue
+			}
+
+			if len(args) > 0 {
+				args = append(args, "--")
+			}
+
+			args = append(args, "remove", "logical_router", string(routerName), "nat")
+			args = append(args, ids...)
+		}
+
+		if len(args) == 0 {
+			return nil
+		}
+
+		_, err = o.nbctl(args...)
+		return err
+	}
+
 	_, err := o.nbctl("--if-exists", "lr-nat-del", string(routerName), "dnat_and_snat")
 	if err != nil {
 		return err
@@ -482,9 +510,8 @@ func (o *OVN) LogicalRouterSNATDeleteAll(routerName OVNRouter) error {
 	return nil
 }
 
-// logicalRouterDNATSNATUUIDs returns the UUIDs of a router's DNAT_AND_SNAT rules by external IP.
-func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]string, error) {
-	natUUIDs := make(map[string][]string)
+// logicalRouterNATUUIDs returns the UUIDs of a router's NAT rules.
+func (o *OVN) logicalRouterNATUUIDs(routerName OVNRouter) ([]string, error) {
 	output, err := o.nbctl("--data=bare", "get", "logical_router", string(routerName), "nat")
 	if err != nil {
 		return nil, err
@@ -502,7 +529,7 @@ func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]str
 	}
 
 	if strings.TrimSpace(output) == "" {
-		return natUUIDs, nil
+		return nil, nil
 	}
 
 	uuids := strings.Split(output, ",")
@@ -514,11 +541,22 @@ func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]str
 		}
 	}
 
+	return uuids, nil
+}
+
+// logicalRouterDNATSNATUUIDs returns the UUIDs of a router's DNAT_AND_SNAT rules by external IP.
+func (o *OVN) logicalRouterDNATSNATUUIDs(routerName OVNRouter) (map[string][]string, error) {
+	natUUIDs := make(map[string][]string)
+	uuids, err := o.logicalRouterNATUUIDs(routerName)
+	if err != nil {
+		return nil, err
+	}
+
 	const batchSize = 512
 	for start := 0; start < len(uuids); start += batchSize {
 		batch := uuids[start:min(start+batchSize, len(uuids))]
 		args := []string{"--format=csv", "--no-headings", "--data=bare", "--columns=_uuid,type,external_ip", "list", "nat"}
-		output, err = o.nbctl(append(args, batch...)...)
+		output, err := o.nbctl(append(args, batch...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -639,8 +677,17 @@ func (o *OVN) logicalRouterDNATSNATUpdate(id string, nat OVNRouterNAT) error {
 
 // LogicalRouterDNATSNATDelete deletes a DNAT_AND_SNAT rule from a logical router.
 func (o *OVN) LogicalRouterDNATSNATDelete(routerName OVNRouter, extIPs ...net.IP) error {
-	args := []string{}
+	args := logicalRouterDNATSNATDeleteAppendArgs(nil, routerName, extIPs...)
 
+	_, err := o.nbctl(args...)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func logicalRouterDNATSNATDeleteAppendArgs(args []string, routerName OVNRouter, extIPs ...net.IP) []string {
 	for _, extIP := range extIPs {
 		if len(args) > 0 {
 			args = append(args, "--")
@@ -649,12 +696,7 @@ func (o *OVN) LogicalRouterDNATSNATDelete(routerName OVNRouter, extIPs ...net.IP
 		args = append(args, "--if-exists", "lr-nat-del", string(routerName), "dnat_and_snat", extIP.String())
 	}
 
-	_, err := o.nbctl(args...)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return args
 }
 
 // LogicalRouterRouteAdd adds a static route to the logical router.
@@ -1656,15 +1698,17 @@ func (o *OVN) LogicalSwitchPortDelete(portName OVNSwitchPort) error {
 	return nil
 }
 
-// LogicalSwitchPortCleanup deletes the named logical switch port and its associated config.
-func (o *OVN) LogicalSwitchPortCleanup(portName OVNSwitchPort, switchName OVNSwitch, switchPortGroupName OVNPortGroup, dnsUUID OVNDNSUUID) error {
+// LogicalSwitchPortCleanup deletes the named logical switch port, its associated config, and forward NAT rules in one transaction.
+func (o *OVN) LogicalSwitchPortCleanup(portName OVNSwitchPort, switchName OVNSwitch, switchPortGroupName OVNPortGroup, dnsUUID OVNDNSUUID, routerName OVNRouter, forwardIPs []net.IP) error {
 	// Remove any existing rules assigned to the entity.
 	removeACLRuleUUIDs, err := o.logicalSwitchPortACLRules(portName)
 	if err != nil {
 		return err
 	}
 
-	args := o.aclRuleDeleteAppendArgs(nil, "port_group", string(switchPortGroupName), removeACLRuleUUIDs)
+	args := logicalRouterDNATSNATDeleteAppendArgs(nil, routerName, forwardIPs...)
+
+	args = o.aclRuleDeleteAppendArgs(args, "port_group", string(switchPortGroupName), removeACLRuleUUIDs)
 
 	// Remove logical switch port.
 	args = o.logicalSwitchPortDeleteAppendArgs(args, portName)

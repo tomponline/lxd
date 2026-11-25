@@ -961,6 +961,118 @@ EOF
     lxc network delete lxdbr0
 }
 
+ovn_forward_nat_tests() {
+    if ! hasNeededAPIExtension network_forward_instance_nat; then
+        echo "Skipping ovn_forward_nat_tests, not supported"
+        return
+    fi
+
+    local family mode gateway listen target router_address expected_source source_address
+
+    echo "==> forward_nat"
+    install_deps python3
+
+    lxc network create lxdbr0 \
+        ipv4.address=10.10.10.1/24 ipv4.nat=true \
+        ipv4.dhcp.ranges=10.10.10.2-10.10.10.199 \
+        ipv4.ovn.ranges=10.10.10.200-10.10.10.254 \
+        ipv4.routes=192.0.2.0/24 \
+        ipv6.address=fd42:4242:4242:1010::1/64 ipv6.nat=true \
+        ipv6.ovn.ranges=fd42:4242:4242:1010::200-fd42:4242:4242:1010::254 \
+        ipv6.routes=2001:db8:1:2::/64
+    lxc network create ovn-forward-nat --type=ovn network=lxdbr0 \
+        ipv4.address=10.42.0.1/24 ipv4.nat=true \
+        ipv6.address=fd42:4242:4242:1616::1/64 ipv6.nat=true ipv6.dhcp.stateful=true
+
+    lxc init "${IMAGE}" u1 -s default
+    lxc config device add u1 eth0 nic network=ovn-forward-nat name=eth0 \
+        ipv4.address=10.42.0.10 ipv6.address=fd42:4242:4242:1616::10
+    lxc start u1
+    waitInstanceBooted u1
+
+    for family in 4 6; do
+        if [ "${family}" = 4 ]; then
+            gateway=10.10.10.1
+            listen=192.0.2.1
+            target=10.42.0.10
+        else
+            gateway=fd42:4242:4242:1010::1
+            listen=2001:db8:1:2::1
+            target=fd42:4242:4242:1616::10
+        fi
+
+        router_address="$(lxc network get ovn-forward-nat "volatile.network.ipv${family}.address")"
+
+        # Route external listen addresses as an upstream router would.
+        ip -"${family}" route add "${listen}" via "${router_address}" dev lxdbr0
+        lxc network forward create ovn-forward-nat "${listen}"
+
+        echo "==> Start an uplink TCP server that reports the connection's source IP"
+        systemd-run --unit="lxd-forward-nat${family}" --collect python3 -c '
+import socket
+import socketserver
+import sys
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.wfile.write((self.client_address[0] + "\n").encode())
+
+class Server(socketserver.TCPServer):
+    address_family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+    allow_reuse_address = True
+
+with Server((sys.argv[1], 8080), Handler) as server:
+    server.serve_forever()
+' "${gateway}"
+        waitTCPPort "${gateway}" 8080
+
+        for mode in nat lb nat; do
+            echo "==> Switch IPv${family} forward to ${mode} mode"
+            if [ "${mode}" = nat ]; then
+                lxc network forward set ovn-forward-nat "${listen}" \
+                    target_address= target_instance=u1 target_device=eth0
+            else
+                lxc network forward set ovn-forward-nat "${listen}" \
+                    target_instance= target_device= target_address="${target}"
+            fi
+
+            sleep 2
+
+            echo "==> Check IPv${family} TCP reaches u1 in ${mode} mode"
+            timeout 10 bash -c "grep -m1 '^SSH-' < '/dev/tcp/${listen}/22'"
+
+            # shellcheck disable=SC2310 # Function intentionally used in a condition to branch on the result.
+            if can_test_ovn_forward_ping; then
+                echo "==> Check IPv${family} ping reaches u1 in ${mode} mode"
+                ping -nc1 -i0.1 -w5 -"${family}" "${listen}"
+            else
+                echo "Skipping OVN forward ping checks on ubuntu-22.04 with deb OVN due to the Jammy OVN regression"
+            fi
+
+            echo "==> Check IPv${family} outbound source IP in ${mode} mode"
+            expected_source="${listen}"
+            if [ "${mode}" = lb ]; then
+                expected_source="${router_address}"
+            fi
+
+            source_address="$(lxc exec u1 -- timeout 10 bash -c "head -n1 < '/dev/tcp/${gateway}/8080'")"
+            if [ "${source_address}" != "${expected_source}" ]; then
+                echo "ERROR: Expected source ${expected_source}, got ${source_address}" >&2
+                exit 1
+            fi
+        done
+
+        systemctl stop "lxd-forward-nat${family}"
+        lxc network forward delete ovn-forward-nat "${listen}"
+        ip -"${family}" route del "${listen}" via "${router_address}" dev lxdbr0
+    done
+
+    echo "==> Clean up"
+    lxc delete -f u1
+    lxc network delete ovn-forward-nat
+    lxc network delete lxdbr0
+}
+
 ovn_load_balancer_tests() {
     echo "==> load_balancer"
     echo "==> Create lxdbr0 bridge to act as uplink network"
@@ -2593,6 +2705,7 @@ else
     # Otherwise run full suite.
     ovn_basic_tests
     ovn_forward_tests
+    ovn_forward_nat_tests
     if hasNeededAPIExtension network_load_balancer; then
       ovn_load_balancer_tests
     else

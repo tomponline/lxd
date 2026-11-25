@@ -24,6 +24,8 @@ This feature can be useful if you have limited external IP addresses and want to
 
 For {ref}`OVN networks <network-ovn>`, network forwards also allow an internal IP address (or specific ports on it) to be forwarded to another internal IP address (or specific ports).
 
+Deleting the targeted instance, or completing a copy-based move that deletes the source, removes the target and its NAT rule while leaving the forward and listen address configured. A targeted NIC cannot be removed while it is targeted by a forward.
+
 ```{tip}
 Network forwards are very similar to using a {ref}`proxy device<devices-proxy>` in NAT mode.
 
@@ -50,6 +52,7 @@ lxc network forward list lxdbr0
 
 ```{note}
 This list displays the listen address of the network forward and its default target address, if set. To view the target addresses for a network forward's ports {ref}`set in its port specifications <network-forwards-port-specifications>`, you can {ref}`show details about the network forward <network-forward-show>` or {ref}`edit the network forward <network-forward-edit>`.
+For instance-targeted OVN forwards, the `TARGET INSTANCE` column (shorthand `i`) shows `<instance>/<device>`.
 ```
 ````
 

@@ -1,10 +1,57 @@
 package device
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/canonical/lxd/lxd/instance"
 )
+
+type removalCheckOVNNetwork struct {
+	ovnNet
+	forwardErr error
+	poolErr    error
+	deviceName string
+	poolCalled bool
+}
+
+func (n *removalCheckOVNNetwork) InstanceDevicePortValidateUseByForward(_ instance.Instance, deviceName string) error {
+	n.deviceName = deviceName
+	return n.forwardErr
+}
+
+func (n *removalCheckOVNNetwork) InstanceDevicePortValidateUseByLoadBalancer(_ instance.Instance) error {
+	n.poolCalled = true
+	return n.poolErr
+}
+
+func TestNICOVNPreRemoveCheck(t *testing.T) {
+	forwardErr := errors.New("NIC is targeted by a forward")
+	poolErr := errors.New("Instance is used by a load balancer pool")
+	for _, tt := range []struct {
+		name       string
+		forwardErr error
+		poolErr    error
+		wantErr    error
+		poolCalled bool
+	}{
+		{name: "forward prevents removal", forwardErr: forwardErr, wantErr: forwardErr},
+		{name: "load balancer still prevents removal", poolErr: poolErr, wantErr: poolErr, poolCalled: true},
+		{name: "unused NIC permits removal", poolCalled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := &removalCheckOVNNetwork{forwardErr: tt.forwardErr, poolErr: tt.poolErr}
+			d := nicOVN{deviceCommon: deviceCommon{name: "eth0"}, network: n}
+			err := d.PreRemoveCheck()
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, "eth0", n.deviceName)
+			require.Equal(t, tt.poolCalled, n.poolCalled)
+		})
+	}
+}
 
 // TestNicEffectiveVLAN tests the mapping from a NIC's "vlan" setting to the VLAN it actually
 // lands on. An unset VLAN takes the parent bridge's default PVID, which differs by bridge driver.

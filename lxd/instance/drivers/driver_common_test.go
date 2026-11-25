@@ -1,12 +1,63 @@
 package drivers
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/canonical/lxd/lxd/db"
 	deviceConfig "github.com/canonical/lxd/lxd/device/config"
+	"github.com/canonical/lxd/lxd/instance"
+	"github.com/canonical/lxd/lxd/state"
+	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/logger"
 )
+
+func TestInstanceEphemeralNetworkForwardAllowed(t *testing.T) {
+	cluster, cleanup := db.NewTestCluster(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	var networkID int64
+	var instanceID int
+	err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		networkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn0", "", db.NetworkTypeOVN, nil)
+		if err != nil {
+			return err
+		}
+
+		err = tx.Tx().QueryRowContext(ctx, `
+INSERT INTO instances (node_id, name, architecture, type, project_id, description)
+VALUES (1, 'c1', 1, 0, 1, '') RETURNING id
+`).Scan(&instanceID)
+		if err != nil {
+			return err
+		}
+
+		_, err = tx.CreateNetworkForward(ctx, networkID, false, &api.NetworkForwardsPost{
+			ListenAddress: "192.0.2.10",
+			NetworkForwardPut: api.NetworkForwardPut{
+				Config: map[string]string{"target_instance": "c1", "target_device": "eth1"},
+			},
+		})
+		return err
+	})
+	require.NoError(t, err)
+
+	d := common{
+		id: instanceID, name: "c1", project: api.Project{Name: api.ProjectDefaultName},
+		state: &state.State{DB: &db.DB{Cluster: cluster}}, logger: logger.Log, ephemeral: true,
+		expandedDevices: deviceConfig.Devices{"root": {"type": "disk", "path": "/", "pool": "default"}},
+	}
+
+	for _, action := range []instance.UpdateAction{instance.UpdateActionUser, instance.UpdateActionInternal} {
+		err := d.validateConfig(nil, nil, nil, nil, nil, nil, action)
+		require.NoError(t, err)
+	}
+}
 
 func TestDeviceVolatile(t *testing.T) {
 	d := &common{

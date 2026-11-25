@@ -161,6 +161,7 @@ readonly test_group_network=(
     "network_forward"
     "network_zone"
     "network_ovn"
+    "network_ovn_forward_nat"
 )
 
 readonly test_group_standalone=(

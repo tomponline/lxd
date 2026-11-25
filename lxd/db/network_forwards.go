@@ -58,7 +58,12 @@ func (c *ClusterTx) CreateNetworkForward(ctx context.Context, networkID int64, m
 		return -1, err
 	}
 
-	return forwardID, err
+	err = c.networkForwardInstanceSet(ctx, networkID, forwardID, info.Config)
+	if err != nil {
+		return -1, err
+	}
+
+	return forwardID, nil
 }
 
 // networkForwardConfigAdd inserts Network forward config keys.
@@ -75,7 +80,7 @@ func networkForwardConfigAdd(tx *sql.Tx, forwardID int64, config map[string]stri
 	defer func() { _ = stmt.Close() }()
 
 	for k, v := range config {
-		if v == "" {
+		if v == "" || k == "target_instance" || k == "target_device" {
 			continue
 		}
 
@@ -83,6 +88,45 @@ func networkForwardConfigAdd(tx *sql.Tx, forwardID int64, config map[string]stri
 		if err != nil {
 			return fmt.Errorf("Failed inserting config: %w", err)
 		}
+	}
+
+	return nil
+}
+
+func (c *ClusterTx) networkForwardInstanceSet(ctx context.Context, networkID int64, forwardID int64, config map[string]string) error {
+	instanceName := config["target_instance"]
+	deviceName := config["target_device"]
+	if (instanceName == "") != (deviceName == "") {
+		return api.StatusErrorf(http.StatusBadRequest, "Both target_instance and target_device must be set")
+	}
+
+	if instanceName == "" {
+		_, err := c.tx.ExecContext(ctx, `DELETE FROM networks_forwards_instances WHERE network_forward_id = ?`, forwardID)
+		return err
+	}
+
+	var instanceID int64
+	err := c.tx.QueryRowContext(ctx, `
+SELECT instances.id
+FROM instances
+JOIN networks ON networks.project_id = instances.project_id
+WHERE networks.id = ? AND instances.name = ?
+`, networkID, instanceName).Scan(&instanceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return api.StatusErrorf(http.StatusBadRequest, "Target instance %q not found in network project", instanceName)
+	}
+
+	if err != nil {
+		return fmt.Errorf("Failed finding target instance: %w", err)
+	}
+
+	_, err = c.tx.ExecContext(ctx, `
+INSERT INTO networks_forwards_instances (network_forward_id, instance_id, device_name)
+VALUES (?, ?, ?)
+ON CONFLICT (network_forward_id) DO UPDATE SET instance_id = excluded.instance_id, device_name = excluded.device_name
+`, forwardID, instanceID, deviceName)
+	if err != nil {
+		return fmt.Errorf("Failed saving network forward target: %w", err)
 	}
 
 	return nil
@@ -130,7 +174,7 @@ func (c *ClusterTx) UpdateNetworkForward(ctx context.Context, networkID int64, f
 		return err
 	}
 
-	return nil
+	return c.networkForwardInstanceSet(ctx, networkID, forwardID, info.Config)
 }
 
 // DeleteNetworkForward deletes an existing Network Forward.
@@ -154,6 +198,73 @@ func (c *ClusterTx) DeleteNetworkForward(ctx context.Context, networkID int64, f
 	}
 
 	return nil
+}
+
+// GetNetworkForwardTargetInstanceID returns the ID of the instance targeted by a forward.
+func (c *ClusterTx) GetNetworkForwardTargetInstanceID(ctx context.Context, forwardID int64) (int, error) {
+	var instanceID int
+	err := c.tx.QueryRowContext(ctx, `
+SELECT instance_id
+FROM networks_forwards_instances
+WHERE network_forward_id = ?
+`, forwardID).Scan(&instanceID)
+	if err != nil {
+		return 0, fmt.Errorf("Failed loading target instance ID: %w", err)
+	}
+
+	return instanceID, nil
+}
+
+// GetInstanceNetworkForwardListenAddresses returns listen addresses of forwards targeting an instance.
+// An empty deviceName matches all of the instance's devices.
+func (c *ClusterTx) GetInstanceNetworkForwardListenAddresses(ctx context.Context, instanceID int, deviceName string) ([]string, error) {
+	q := `
+SELECT networks_forwards.listen_address
+FROM networks_forwards
+JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+WHERE networks_forwards_instances.instance_id = ?
+`
+	args := []any{instanceID}
+	if deviceName != "" {
+		q += ` AND networks_forwards_instances.device_name = ?`
+		args = append(args, deviceName)
+	}
+
+	return query.SelectStrings(ctx, c.tx, q, args...)
+}
+
+// GetInstanceNetworkForwards returns forward listen addresses targeting instances on a member, by project and network.
+func (c *ClusterTx) GetInstanceNetworkForwards(ctx context.Context, memberName string) (map[string]map[string][]string, error) {
+	q := `
+SELECT projects.name, networks.name, networks_forwards.listen_address
+FROM networks_forwards
+JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+JOIN instances ON instances.id = networks_forwards_instances.instance_id
+JOIN nodes ON nodes.id = instances.node_id
+JOIN networks ON networks.id = networks_forwards.network_id
+JOIN projects ON projects.id = networks.project_id
+WHERE nodes.name = ?
+`
+	forwards := make(map[string]map[string][]string)
+	err := query.Scan(ctx, c.tx, q, func(scan func(dest ...any) error) error {
+		var project, network, listenAddress string
+		err := scan(&project, &network, &listenAddress)
+		if err != nil {
+			return err
+		}
+
+		if forwards[project] == nil {
+			forwards[project] = make(map[string][]string)
+		}
+
+		forwards[project][network] = append(forwards[project][network], listenAddress)
+		return nil
+	}, memberName)
+	if err != nil {
+		return nil, err
+	}
+
+	return forwards, nil
 }
 
 // GetNetworkForward returns the Network Forward ID and info for the given network ID and listen address.
@@ -186,7 +297,6 @@ func networkForwardConfig(ctx context.Context, tx *ClusterTx, forwardID int64, f
 	WHERE network_forward_id=?
 	`
 
-	forward.Config = make(map[string]string)
 	return query.Scan(ctx, tx.Tx(), q, func(scan func(dest ...any) error) error {
 		var key, value string
 
@@ -401,9 +511,13 @@ func (c *ClusterTx) GetNetworkForwards(ctx context.Context, networkID int64, mem
 		networks_forwards.listen_address,
 		networks_forwards.description,
 		IFNULL(nodes.name, "") as location,
-		networks_forwards.ports
+		networks_forwards.ports,
+		instances.name,
+		networks_forwards_instances.device_name
 	FROM networks_forwards
 	LEFT JOIN nodes ON nodes.id = networks_forwards.node_id
+	LEFT JOIN networks_forwards_instances ON networks_forwards_instances.network_forward_id = networks_forwards.id
+	LEFT JOIN instances ON instances.id = networks_forwards_instances.instance_id
 	WHERE networks_forwards.network_id = ?
 	`)
 
@@ -425,11 +539,22 @@ func (c *ClusterTx) GetNetworkForwards(ctx context.Context, networkID int64, mem
 	err = query.Scan(ctx, c.tx, q.String(), func(scan func(dest ...any) error) error {
 		var forwardID = int64(-1)
 		var portsJSON string
+		var instanceName, deviceName sql.NullString
 		var forward api.NetworkForward
 
-		err := scan(&forwardID, &forward.ListenAddress, &forward.Description, &forward.Location, &portsJSON)
+		err := scan(&forwardID, &forward.ListenAddress, &forward.Description, &forward.Location, &portsJSON, &instanceName, &deviceName)
 		if err != nil {
 			return err
+		}
+
+		forward.Config = make(map[string]string)
+		if instanceName.Valid != deviceName.Valid {
+			return fmt.Errorf("Invalid instance target for network forward ID %d", forwardID)
+		}
+
+		if instanceName.Valid {
+			forward.Config["target_instance"] = instanceName.String
+			forward.Config["target_device"] = deviceName.String
 		}
 
 		forward.Ports = []api.NetworkForwardPort{}
