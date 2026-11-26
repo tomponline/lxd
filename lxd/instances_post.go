@@ -31,7 +31,6 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/operations"
-	"github.com/canonical/lxd/lxd/placement"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/registry"
@@ -49,7 +48,10 @@ import (
 	"github.com/canonical/lxd/shared/version"
 )
 
-func ensureDownloadedImageFitWithinBudget(ctx context.Context, s *state.State, op *operations.Operation, p api.Project, imgAlias string, source api.InstanceSource, imgType string) (*api.Image, error) {
+// ensureDownloadedImageFitWithinBudget downloads the registry image of source into the image project of p, within
+// the image budget of p. A non-empty fingerprint pins the image that the caller resolved, and image is its metadata
+// when the caller read it. A non-empty excludeInstance names the instance of p that the budget does not count.
+func ensureDownloadedImageFitWithinBudget(ctx context.Context, s *state.State, op *operations.Operation, p api.Project, imgAlias string, source api.InstanceSource, imgType string, fingerprint string, image *api.Image, excludeInstance string) (*api.Image, error) {
 	var autoUpdate bool
 	var err error
 	if p.Config["images.auto_update_cached"] != "" {
@@ -60,7 +62,7 @@ func ensureDownloadedImageFitWithinBudget(ctx context.Context, s *state.State, o
 
 	var budget int64
 	err = s.DB.Cluster.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.ClusterTx) error {
-		budget, err = limits.GetImageSpaceBudget(ctx, s.GlobalConfig, tx, p.Name)
+		budget, err = limits.GetImageSpaceBudget(ctx, s.GlobalConfig, tx, p.Name, excludeInstance)
 		return err
 	})
 	if err != nil {
@@ -87,144 +89,14 @@ func ensureDownloadedImageFitWithinBudget(ctx context.Context, s *state.State, o
 		ProjectName:       imgProject,
 		Budget:            budget,
 		SourceProjectName: source.Project,
+		Fingerprint:       fingerprint,
+		Image:             image,
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	return imgDownloaded, nil
-}
-
-func createFromImage(r *http.Request, s *state.State, p api.Project, profiles []api.Profile, img *api.Image, imgAlias string, req *api.InstancesPost) response.Response {
-	if s.DB.Cluster.LocalNodeIsEvacuated() {
-		return response.Forbidden(errors.New("Cluster member is evacuated"))
-	}
-
-	dbType, err := instancetype.New(string(req.Type))
-	if err != nil {
-		return response.BadRequest(err)
-	}
-
-	run := func(ctx context.Context, op *operations.Operation) error {
-		devices := deviceConfig.NewDevices(req.Devices)
-
-		args := db.InstanceArgs{
-			Project:     p.Name,
-			Config:      req.Config,
-			Type:        dbType,
-			Description: req.Description,
-			Devices:     deviceConfig.ApplyDeviceInitialValues(devices, profiles),
-			Ephemeral:   req.Ephemeral,
-			Name:        req.Name,
-			Profiles:    profiles,
-		}
-
-		if req.Source.ImageRegistry != "" {
-			img, err = ensureDownloadedImageFitWithinBudget(ctx, s, op, p, imgAlias, req.Source, string(req.Type))
-			if err != nil {
-				return err
-			}
-		} else if img != nil {
-			err := ensureImageIsLocallyAvailable(ctx, s, img, args.Project)
-			if err != nil {
-				return err
-			}
-		} else {
-			return errors.New("Image not provided for instance creation")
-		}
-
-		args.Architecture, err = osarch.ArchitectureId(img.Architecture)
-		if err != nil {
-			return err
-		}
-
-		// Actually create the instance.
-		err = instanceCreateFromImage(ctx, s, img, args, op)
-		if err != nil {
-			return err
-		}
-
-		return instanceCreateFinish(ctx, s, req, args, nil, op)
-	}
-
-	args := operations.OperationArgs{
-		ProjectName: p.Name,
-		EntityURL:   api.NewURL().Path(version.APIVersion, "projects", p.Name),
-		Type:        operationtype.InstanceCreate,
-		Class:       operationtype.OperationClassTask,
-		RunHook:     run,
-		Metadata: map[string]any{
-			api.MetadataEntityURL: api.NewURL().Path(version.APIVersion, "instances", req.Name).Project(p.Name).String(),
-		},
-	}
-
-	op, err := operations.ScheduleUserOperationFromRequest(s, r, args)
-	if err != nil {
-		return response.InternalError(err)
-	}
-
-	return response.OperationResponse(op)
-}
-
-func createFromNone(r *http.Request, s *state.State, projectName string, profiles []api.Profile, req *api.InstancesPost) response.Response {
-	if s.DB.Cluster.LocalNodeIsEvacuated() {
-		return response.Forbidden(errors.New("Cluster member is evacuated"))
-	}
-
-	dbType, err := instancetype.New(string(req.Type))
-	if err != nil {
-		return response.BadRequest(err)
-	}
-
-	devices := deviceConfig.NewDevices(req.Devices)
-
-	args := db.InstanceArgs{
-		Project:     projectName,
-		Config:      req.Config,
-		Type:        dbType,
-		Description: req.Description,
-		Devices:     deviceConfig.ApplyDeviceInitialValues(devices, profiles),
-		Ephemeral:   req.Ephemeral,
-		Name:        req.Name,
-		Profiles:    profiles,
-	}
-
-	if req.Architecture != "" {
-		architecture, err := osarch.ArchitectureId(req.Architecture)
-		if err != nil {
-			return response.InternalError(err)
-		}
-
-		args.Architecture = architecture
-	}
-
-	run := func(ctx context.Context, op *operations.Operation) error {
-		// Actually create the instance.
-		_, err := instanceCreateAsEmpty(ctx, s, args, op)
-		if err != nil {
-			return err
-		}
-
-		return instanceCreateFinish(ctx, s, req, args, nil, op)
-	}
-
-	opArgs := operations.OperationArgs{
-		ProjectName: projectName,
-		EntityURL:   api.NewURL().Path(version.APIVersion, "projects", projectName),
-		Type:        operationtype.InstanceCreate,
-		Class:       operationtype.OperationClassTask,
-		RunHook:     run,
-		Metadata: map[string]any{
-			api.MetadataEntityURL: api.NewURL().Path(version.APIVersion, "instances", req.Name).Project(projectName).String(),
-		},
-	}
-
-	op, err := operations.ScheduleUserOperationFromRequest(s, r, opArgs)
-	if err != nil {
-		return response.InternalError(err)
-	}
-
-	return response.OperationResponse(op)
 }
 
 // instanceMigrationSinkResult holds the outputs of prepareInstanceMigrationSink needed by
@@ -1659,7 +1531,6 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	var sourceImage *api.Image
 	var sourceImageRef string
 	var sourceMemberInfo *db.NodeInfo
-	var candidateMembers []db.NodeInfo
 	var targetMemberInfo *db.NodeInfo
 	var targetGroupName string
 	var placementGroupName string
@@ -1672,22 +1543,8 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	// A connected image registry is needed to determined suitable architectures for instance creation.
 	if req.Source.ImageRegistry != "" {
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
-			dbImageRegistry, err := dbCluster.GetImageRegistry(ctx, tx.Tx(), req.Source.ImageRegistry)
-			if err != nil {
-				if response.IsNotFoundError(err) {
-					return api.StatusErrorf(http.StatusNotFound, "Image registry not found")
-				}
-
-				return fmt.Errorf("Failed fetching image registry %q: %w", req.Source.ImageRegistry, err)
-			}
-
-			config, err := dbCluster.GetImageRegistryConfig(ctx, tx.Tx(), &dbImageRegistry.ID)
-			if err != nil {
-				return fmt.Errorf("Failed loading image registry config: %w", err)
-			}
-
-			imageRegistry = dbImageRegistry.ToAPI(config)
-			return nil
+			imageRegistry, err = registry.LoadImageRegistry(ctx, tx, targetProjectName, req.Source.ImageRegistry)
+			return err
 		})
 		if err != nil {
 			return response.SmartError(err)
@@ -1700,33 +1557,65 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
-	// If the instance type wasn't specified and we have a LXD protocol registry, pre-fetch the image
-	// type from the remote so we can infer it inside the main transaction without making a
-	// network call while holding the DB lock.
-	var remoteImageType string
-	if req.Type == "" && imageRegistry != nil && imageRegistry.Protocol == api.ImageRegistryProtocolLXD && remoteServer != nil {
+	// Read the image from its registry before the main transaction, so that the transaction holds no network
+	// call. The result gives the type of the image, when the request has none, and its architectures.
+	var remoteImage instance.RemoteImage
+	if remoteServer != nil && !clusterNotification {
 		imgRef := req.Source.Fingerprint
 		if imgRef == "" {
 			imgRef = req.Source.Alias
 		}
 
-		if imgRef != "" {
-			// Try resolving as an alias first, as the fingerprint field may contain an alias name.
-			alias, _, err := remoteServer.GetImageAlias(imgRef)
-			if err == nil {
-				remoteImageType = alias.Type
-			} else {
-				// Fall back to fetching by fingerprint.
-				info, _, err := remoteServer.GetImage(imgRef)
-				if err == nil {
-					remoteImageType = info.Type
-				}
-			}
+		remoteImage, err = instance.ResolveRemoteImage(remoteServer, imageRegistry.Protocol, req, imgRef)
+		if err != nil {
+			return response.SmartError(err)
 		}
 	}
 
 	// Set to true once we find that the request is currently handled on a member which isn't hosting the source instance.
 	sourceInstOnDifferentMember := false
+
+	// For an image or a none source, the placement transaction writes the instance row, and the target completes it
+	// with the internal create request.
+	receiverCreates := !clusterNotification && (req.Source.Type == api.SourceTypeImage || req.Source.Type == api.SourceTypeNone)
+	var createReq internalInstanceCreatePost
+
+	// Authorize a private image of a different project before the placement transaction, so that the instance row
+	// holds no data of an image that the caller cannot view. The placement transaction checks that it resolves the
+	// same image.
+	var authorizedImageURL string
+	if receiverCreates && req.Source.Type == api.SourceTypeImage && req.Source.ImageRegistry == "" && req.Source.Project != "" && req.Source.Project != targetProjectName {
+		var imageURL string
+		var checker func(ctx context.Context) error
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			var imageRef string
+			var img *api.Image
+			img, checker, err = resolveSourceImageFromCache(r, s, tx, targetProjectName, req.Source, &imageRef, string(req.Type))
+			if err != nil || checker == nil {
+				return err
+			}
+
+			imgURL, err := sourceImageURL(ctx, tx, req.Source.Project, img.Fingerprint)
+			if err != nil {
+				return err
+			}
+
+			imageURL = imgURL.String()
+			return nil
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		if checker != nil {
+			err = checker(r.Context())
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			authorizedImageURL = imageURL
+		}
+	}
 
 	target := request.QueryParam(r, "target")
 
@@ -1850,6 +1739,20 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 				return err
 			}
 
+			// The instance row can use only the image that the caller authorized before the transaction.
+			if receiverCreates && imageAuthorizationChecker != nil {
+				imgURL, err := sourceImageURL(ctx, tx, req.Source.Project, sourceImage.Fingerprint)
+				if err != nil {
+					return err
+				}
+
+				if imgURL.String() != authorizedImageURL {
+					return api.StatusErrorf(http.StatusConflict, "The source image changed during the request")
+				}
+
+				imageAuthorizationChecker = nil
+			}
+
 			// If type wasn't specified, match the image type where appropriate.
 			if req.Type == "" {
 				// We infer the type from the image if:
@@ -1863,8 +1766,8 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 					var imgType string
 					if sourceImage != nil {
 						imgType = sourceImage.Type
-					} else if remoteImageType != "" {
-						imgType = remoteImageType
+					} else if remoteImage.Type != "" {
+						imgType = remoteImage.Type
 					}
 
 					if imgType != "" {
@@ -1957,44 +1860,16 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 			}
 		}
 
+		createInput := instancesPostCreateInput{
+			targetProject: targetProject,
+			req:           &req,
+			profiles:      profiles,
+			imageRef:      sourceImageRef,
+			remoteImage:   remoteImage,
+		}
+
 		if s.ServerClustered && !clusterNotification && targetMemberInfo == nil {
-			// Determine which cluster members are suitable for this instance based on its image architecture.
-			// We pass the pre-connected remoteServer (if any) to resolve architectures for registry-based images.
-			architectures, err := instance.SuitableArchitectures(ctx, s, tx, targetProjectName, sourceInst, sourceImageRef, req, remoteServer)
-			if err != nil {
-				return err
-			}
-
-			// If no architectures have been ascertained from the source then use the default
-			// architecture from project or global config if available.
-			if len(architectures) < 1 {
-				defaultArch := targetProject.Config["images.default_architecture"]
-				if defaultArch == "" {
-					defaultArch = s.GlobalConfig.ImagesDefaultArchitecture()
-				}
-
-				if defaultArch != "" {
-					defaultArchID, err := osarch.ArchitectureId(defaultArch)
-					if err != nil {
-						return err
-					}
-
-					architectures = append(architectures, defaultArchID)
-				} else {
-					architectures = nil // Don't exclude candidate members based on architecture.
-				}
-			}
-
-			clusterGroupsAllowed := limits.GetRestrictedClusterGroups(targetProject)
-
-			candidateMembers, err = tx.GetCandidateMembers(ctx, allMembers, architectures, targetGroupName, clusterGroupsAllowed, s.GlobalConfig.OfflineThreshold())
-			if err != nil {
-				return err
-			}
-
-			expandedConfig := instancetype.ExpandInstanceConfig(s.GlobalConfig.Dump(), req.Config, profiles)
-			placementGroupName = expandedConfig["placement.group"]
-			targetMemberInfo, err = instancesPostSelectClusterMember(ctx, tx, placementGroupName, candidateMembers, targetProject.Name)
+			targetMemberInfo, placementGroupName, err = instancesPostPlace(ctx, s, tx, createInput, sourceInst, allMembers, targetGroupName)
 			if err != nil {
 				return err
 			}
@@ -2022,6 +1897,19 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 			}
 		}
 
+		if receiverCreates {
+			// Record the cluster group as a volatile config key if present.
+			clusterGroup := ""
+			if placementGroupName == "" {
+				clusterGroup = targetGroupName
+			}
+
+			createReq, err = instancesPostCreateRecord(ctx, s, tx, createInput, sourceImage, targetMemberInfo, clusterGroup)
+			if err != nil {
+				return err
+			}
+		}
+
 		return nil
 	})
 	if err != nil {
@@ -2035,6 +1923,10 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		if err != nil {
 			return response.SmartError(err)
 		}
+	}
+
+	if receiverCreates {
+		return instancesPostSendCreate(r, s, createReq, targetMemberInfo)
 	}
 
 	poolSupportsInternalCopy := false
@@ -2098,10 +1990,9 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	// Perform the actual copy (including internal copy when clustered).
 
 	switch req.Source.Type {
-	case api.SourceTypeImage:
-		return createFromImage(r, s, *targetProject, profiles, sourceImage, sourceImageRef, &req)
-	case api.SourceTypeNone:
-		return createFromNone(r, s, targetProjectName, profiles, &req)
+	case api.SourceTypeImage, api.SourceTypeNone:
+		// The receiver writes the instance row of these sources, and sends the internal create request.
+		return response.BadRequest(fmt.Errorf("A cluster notification cannot create an instance from a %q source", req.Source.Type))
 	case api.SourceTypeMigration:
 		return createFromMigration(r, s, targetProjectName, profiles, &req, clusterNotification)
 	case api.SourceTypeConversion:
@@ -2113,42 +2004,6 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 	default:
 		return response.BadRequest(fmt.Errorf("Unknown source type %s", req.Source.Type))
 	}
-}
-
-// instancesPostSelectClusterMember determines which cluster member to use for placing an instance during creation or migration.
-// It first checks whether the instance belongs to a placement group and, if so, applies the placement group’s policy and rigor to filter the available members.
-// Among the remaining candidates, the member with the fewest existing instances is selected.
-// If the instance does not belong to a placement group, the member with the fewest instances is chosen from all candidates.
-func instancesPostSelectClusterMember(ctx context.Context, tx *db.ClusterTx, placementGroupName string, candidateMembers []db.NodeInfo, projectName string) (*db.NodeInfo, error) {
-	// Check if instance is using a placement group.
-	if placementGroupName == "" {
-		return tx.GetNodeWithLeastInstances(ctx, candidateMembers)
-	}
-
-	placementGroup, err := dbCluster.GetPlacementGroup(ctx, tx.Tx(), placementGroupName, projectName)
-	if err != nil {
-		return nil, err
-	}
-
-	configs, err := dbCluster.PlacementGroupsConfigStore().GetByEntityIDs(ctx, tx.Tx(), placementGroup.Row.ID)
-	if err != nil {
-		return nil, err
-	}
-
-	apiPlacementGroup := placementGroup.ToAPI(configs)
-
-	filteredCandidates, err := placement.Filter(ctx, tx, candidateMembers, *apiPlacementGroup, false)
-	if err != nil {
-		return nil, err
-	}
-
-	// Early return if only a single candidate.
-	if len(filteredCandidates) == 1 {
-		return &filteredCandidates[0], nil
-	}
-
-	// Use filtered candidates to pick the node with least instances.
-	return tx.GetNodeWithLeastInstances(ctx, filteredCandidates)
 }
 
 func instanceFindStoragePool(s *state.State, projectName string, req *api.InstancesPost) (storagePool string, storagePoolProfile string, localRootDiskDeviceKey string, localRootDiskDevice map[string]string, err error) {
