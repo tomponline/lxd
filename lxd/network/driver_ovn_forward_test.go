@@ -636,6 +636,13 @@ func TestForwardNATApply(t *testing.T) {
 	printf '%s\n' "$@" >> "$OVN_TEST_LOG"
 	printf '%s\n' --- >> "$OVN_TEST_LOG"
 	case " $* " in
+		*" lr-nat-del "*)
+			if [ "$OVN_TEST_FAIL_DEL" = 1 ]; then echo 'injected NAT delete error' >&2; exit 1; fi
+			if [ -n "$OVN_TEST_DELETE_READY" ] && [ ! -f "$OVN_TEST_DELETE_READY" ]; then
+				: > "$OVN_TEST_DELETE_READY"
+				while [ ! -f "$OVN_TEST_DELETE_RELEASE" ]; do sleep 0.01; done
+			fi
+			;;
 		*" lr-nat-add "*|*" set nat "*)
 			if [ "$OVN_TEST_FAIL_ADD" = 1 ]; then echo 'injected NAT error' >&2; exit 1; fi
 			if [ "$OVN_TEST_RACE_ADD" = 1 ] && [ ! -f "$OVN_TEST_RACE_MARKER" ]; then
@@ -745,7 +752,7 @@ func TestForwardNATApply(t *testing.T) {
 			return err
 		}
 
-		networkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn0", "", db.NetworkTypeOVN, nil)
+		networkID, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn0", "", db.NetworkTypeOVN, map[string]string{"network": "uplink"})
 		if err != nil {
 			return err
 		}
@@ -785,6 +792,439 @@ func TestForwardNATApply(t *testing.T) {
 		state:  &state.State{DB: &db.DB{Cluster: cluster}, GlobalConfig: globalConfig, BGP: bgp.NewServer()},
 		logger: logger.Log,
 	}}
+
+	t.Run("network start cleans stale LB-mode NAT rules", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+		require.NoError(t, n.forwardNATCleanupLoadBalancers())
+		log, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		require.Empty(t, log)
+
+		err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			otherNetworkID, err := tx.CreateNetwork(ctx, api.ProjectDefaultName, "ovn-other", "", db.NetworkTypeOVN, nil)
+			if err != nil {
+				return err
+			}
+
+			_, err = tx.Tx().ExecContext(ctx, `
+INSERT INTO instances (node_id, name, architecture, type, project_id, description) VALUES (1, 'cleanup-target', 1, 0, 1, '');
+`)
+			if err != nil {
+				return err
+			}
+
+			for _, entry := range []struct {
+				networkID int64
+				address   string
+				config    map[string]string
+			}{
+				{networkID, "192.0.2.20", map[string]string{"target_address": "10.0.0.2"}},
+				{networkID, "192.0.2.21", map[string]string{"target_instance": "cleanup-target", "target_device": "eth0"}},
+				{otherNetworkID, "192.0.2.22", nil},
+			} {
+				_, err = tx.CreateNetworkForward(ctx, entry.networkID, false, &api.NetworkForwardsPost{
+					ListenAddress: entry.address, NetworkForwardPut: api.NetworkForwardPut{Config: entry.config},
+				})
+				if err != nil {
+					return err
+				}
+			}
+
+			_, err = tx.Tx().ExecContext(ctx, `DELETE FROM instances WHERE name = 'cleanup-target'`)
+			return err
+		})
+		require.NoError(t, err)
+		defer func() {
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				_, err := tx.Tx().ExecContext(ctx, `DELETE FROM networks_forwards WHERE listen_address IN ('192.0.2.20', '192.0.2.21', '192.0.2.22')`)
+				return err
+			})
+			require.NoError(t, err)
+		}()
+
+		t.Run("batch excludes active NAT forwards and other networks", func(t *testing.T) {
+			require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+			require.NoError(t, n.forwardNATCleanupLoadBalancers())
+			log, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			output := string(log)
+			require.Equal(t, 1, strings.Count(output, "---\n"))
+			require.Contains(t, output, "dnat_and_snat\n192.0.2.20\n")
+			require.Contains(t, output, "dnat_and_snat\n192.0.2.21\n")
+			require.NotContains(t, output, "192.0.2.10")
+			require.NotContains(t, output, "2001:db8::10")
+			require.NotContains(t, output, "192.0.2.22")
+		})
+
+		t.Run("reports OVN deletion failure", func(t *testing.T) {
+			t.Setenv("OVN_TEST_FAIL_DEL", "1")
+			err := n.forwardNATCleanupLoadBalancers()
+			require.ErrorContains(t, err, "injected NAT delete error")
+		})
+
+		t.Run("reapplies a forward switched to NAT during cleanup", func(t *testing.T) {
+			clearNATState(t)
+			t.Setenv("OVN_TEST_PORT_ADDRESSES", "10.0.0.2")
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				memberID, err := tx.CreateNode("cleanup-remote", "127.0.0.1:8445")
+				if err != nil {
+					return err
+				}
+
+				_, err = tx.Tx().ExecContext(ctx, `
+INSERT INTO instances (node_id, name, architecture, type, project_id, description) VALUES (?, 'cleanup-remote-target', 1, 0, 1, '');
+INSERT INTO instances_config (instance_id, key, value) VALUES
+	((SELECT id FROM instances WHERE name = 'cleanup-remote-target'), 'volatile.uuid', 'cleanup-uuid'),
+	((SELECT id FROM instances WHERE name = 'cleanup-remote-target'), 'volatile.eth0.hwaddr', '00:16:3e:01:02:04');
+INSERT INTO instances_devices (instance_id, name, type) VALUES ((SELECT id FROM instances WHERE name = 'cleanup-remote-target'), 'eth0', 1);
+INSERT INTO instances_devices_config (instance_device_id, key, value)
+	VALUES ((SELECT id FROM instances_devices WHERE instance_id = (SELECT id FROM instances WHERE name = 'cleanup-remote-target')), 'network', 'ovn0');
+`, memberID)
+				return err
+			})
+			require.NoError(t, err)
+			defer func() {
+				err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					_, err := tx.Tx().ExecContext(ctx, `
+DELETE FROM instances WHERE name = 'cleanup-remote-target';
+DELETE FROM nodes WHERE name = 'cleanup-remote';
+`)
+					return err
+				})
+				require.NoError(t, err)
+			}()
+
+			ready := filepath.Join(dir, "delete-ready")
+			release := filepath.Join(dir, "delete-release")
+			t.Setenv("OVN_TEST_DELETE_READY", ready)
+			t.Setenv("OVN_TEST_DELETE_RELEASE", release)
+			require.NoError(t, os.WriteFile(logPath, nil, 0o600))
+
+			done := make(chan struct{})
+			result := make(chan error, 1)
+			go func() {
+				result <- n.forwardNATCleanupLoadBalancers()
+				close(done)
+			}()
+			defer func() {
+				_ = os.WriteFile(release, nil, 0o600)
+				<-done
+			}()
+
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(ready)
+				return err == nil
+			}, 5*time.Second, 10*time.Millisecond)
+
+			err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				id, _, err := tx.GetNetworkForward(ctx, networkID, false, "192.0.2.20")
+				if err != nil {
+					return err
+				}
+
+				return tx.UpdateNetworkForward(ctx, networkID, id, api.NetworkForwardPut{
+					Config: map[string]string{"target_instance": "cleanup-remote-target", "target_device": "eth0"},
+				})
+			})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(release, nil, 0o600))
+			require.NoError(t, <-result)
+
+			log, err := os.ReadFile(logPath)
+			require.NoError(t, err)
+			require.Contains(t, string(log), "dnat_and_snat\n192.0.2.20\n10.0.0.2\n")
+		})
+	})
+
+	t.Run("NIC start reconciles instance forwards", func(t *testing.T) {
+		var instanceID int
+		err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			return tx.Tx().QueryRowContext(ctx, `SELECT id FROM instances WHERE name = 'c1'`).Scan(&instanceID)
+		})
+		require.NoError(t, err)
+
+		for _, tt := range []struct {
+			name         string
+			addresses    string
+			otherNetwork bool
+			otherTarget  bool
+			fail         bool
+			want         []string
+		}{
+			{
+				name:      "new dual-stack addresses",
+				addresses: "10.0.0.3 fd42::3",
+				want:      []string{"dnat_and_snat\n192.0.2.10\n10.0.0.3\n", "dnat_and_snat\n2001:db8::10\nfd42::3\n"},
+			},
+			{
+				name: "no addresses removes stale rule",
+				want: []string{"lr-nat-del\n" + string(n.getRouterName()) + "\ndnat_and_snat\n192.0.2.10"},
+			},
+			{name: "another network", addresses: "10.0.0.3 fd42::3", otherNetwork: true},
+			{name: "another instance", addresses: "10.0.0.3 fd42::3", otherTarget: true},
+			{name: "OVN failure", addresses: "10.0.0.3 fd42::3", fail: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				clearNATState(t)
+				t.Setenv("OVN_TEST_PORT_ADDRESSES", tt.addresses)
+				t.Setenv("OVN_TEST_ROUTER_NAT", "[]")
+				t.Setenv("OVN_TEST_NAT_ROWS", "")
+				t.Setenv("OVN_TEST_FAIL_ADD", "")
+				if tt.fail {
+					t.Setenv("OVN_TEST_FAIL_ADD", "1")
+				}
+
+				err := os.WriteFile(logPath, nil, 0o600)
+				require.NoError(t, err)
+				network := n
+				if tt.otherNetwork {
+					network.id++
+				}
+
+				targetID := instanceID
+				if tt.otherTarget {
+					targetID++
+				}
+
+				err = network.InstanceDevicePortStart(forwardRemovalInstance{id: targetID})
+				if tt.fail {
+					require.ErrorContains(t, err, "Failed updating NAT forwards for instance")
+					require.ErrorContains(t, err, "injected NAT error")
+					return
+				}
+
+				require.NoError(t, err)
+				log, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				for _, want := range tt.want {
+					require.Contains(t, string(log), want)
+				}
+
+				if tt.otherNetwork || tt.otherTarget {
+					require.Empty(t, log)
+				}
+			})
+		}
+	})
+
+	t.Run("location commit reconciles instance forwards", func(t *testing.T) {
+		t.Setenv("OVN_TEST_PORT_ADDRESSES", "10.0.0.2 fd42::2")
+		var instanceID int
+		var sourceMember string
+		err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			member, err := tx.GetNodeByID(ctx, 1)
+			if err != nil {
+				return err
+			}
+
+			sourceMember = member.Name
+			_, err = tx.CreateNode("destination", "127.0.0.1:8443")
+			if err != nil {
+				return err
+			}
+
+			err = tx.Tx().QueryRowContext(ctx, `SELECT id FROM instances WHERE name = 'c1'`).Scan(&instanceID)
+			if err != nil {
+				return err
+			}
+
+			return tx.UpdateNodeRoles(1, []db.ClusterRole{db.ClusterRoleOVNChassis})
+		})
+		require.NoError(t, err)
+		defer func() {
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				_, err := tx.Tx().ExecContext(ctx, `UPDATE instances SET node_id = 1, name = 'c1' WHERE id = ?`, instanceID)
+				if err != nil {
+					return err
+				}
+
+				return tx.UpdateNodeRoles(1, nil)
+			})
+			require.NoError(t, err)
+		}()
+
+		for _, tt := range []struct {
+			name        string
+			member      string
+			distributed bool
+			fail        bool
+		}{
+			{name: "source chassis", member: sourceMember, distributed: true},
+			{name: "destination is not a chassis", member: "destination"},
+			{name: "move back to chassis", member: sourceMember, distributed: true},
+			{name: "OVN failure is returned after commit", member: "destination", fail: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				clearNATState(t)
+				err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					return tx.UpdateInstanceNode(ctx, api.ProjectDefaultName, "c1", "c1", instanceID, tt.member, 0, 0)
+				})
+				require.NoError(t, err)
+				t.Setenv("OVN_TEST_FAIL_ADD", "")
+				if tt.fail {
+					t.Setenv("OVN_TEST_FAIL_ADD", "1")
+				}
+
+				err = os.WriteFile(logPath, nil, 0o600)
+				require.NoError(t, err)
+				err = UpdateInstanceForwards(ctx, n.state, instanceID)
+				if tt.fail {
+					require.ErrorContains(t, err, "injected NAT error")
+					return
+				}
+
+				require.NoError(t, err)
+				log, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				output := string(log)
+				require.Contains(t, output, "dnat_and_snat\n192.0.2.10\n10.0.0.2\n")
+				require.Contains(t, output, "dnat_and_snat\n2001:db8::10\nfd42::2\n")
+				port := string(n.getInstanceDevicePortName("test-uuid", "eth0"))
+				if tt.distributed {
+					require.Contains(t, output, "\n"+port+"\n00:16:3e:01:02:03\n")
+				} else {
+					require.NotContains(t, output, "\n"+port+"\n")
+				}
+			})
+		}
+
+		err = os.WriteFile(logPath, nil, 0o600)
+		require.NoError(t, err)
+		require.NoError(t, UpdateInstanceForwards(ctx, n.state, instanceID+1))
+		log, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		require.Empty(t, log)
+
+		err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			_, err := tx.Tx().ExecContext(ctx, `UPDATE instances SET name = 'renamed' WHERE id = ?`, instanceID)
+			return err
+		})
+		require.NoError(t, err)
+		clearNATState(t)
+		require.NoError(t, UpdateInstanceForwards(ctx, n.state, instanceID))
+		log, err = os.ReadFile(logPath)
+		require.NoError(t, err)
+		require.Contains(t, string(log), "dnat_and_snat\n192.0.2.10\n10.0.0.2\n")
+	})
+
+	t.Run("chassis changes reconcile local instance forwards", func(t *testing.T) {
+		t.Setenv("OVN_TEST_PORT_ADDRESSES", "10.0.0.2 fd42::2")
+		var remoteID int64
+		err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			var err error
+			remoteID, err = tx.CreateNode("other-chassis", "127.0.0.1:8444")
+			return err
+		})
+		require.NoError(t, err)
+		defer func() {
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				_, err := tx.Tx().ExecContext(ctx, `UPDATE nodes SET state = ? WHERE id = 1;
+UPDATE instances SET node_id = 1 WHERE name = 'c1'`, db.ClusterMemberStateCreated)
+				if err != nil {
+					return err
+				}
+
+				err = tx.UpdateNodeRoles(1, nil)
+				if err != nil {
+					return err
+				}
+
+				return tx.UpdateNodeRoles(remoteID, nil)
+			})
+			require.NoError(t, err)
+		}()
+
+		for _, tt := range []struct {
+			name        string
+			chassis     string
+			evacuated   bool
+			apply       func() error
+			distributed bool
+			fail        bool
+		}{
+			{name: "no assigned chassis", apply: n.forwardNATUpdateForLocalInstances, distributed: true},
+			{name: "only remote chassis", chassis: "remote", apply: n.forwardNATUpdateForLocalInstances},
+			{name: "local chassis", chassis: "local", apply: n.forwardNATUpdateForLocalInstances, distributed: true},
+			{name: "evacuate", chassis: "local", evacuated: true, apply: n.Evacuate},
+			{name: "restore", chassis: "local", apply: n.Restore, distributed: true},
+			{name: "restore reports OVN failure", chassis: "local", apply: n.Restore, fail: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				clearNATState(t)
+				err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					for id, member := range map[int64]string{1: "local", remoteID: "remote"} {
+						var roles []db.ClusterRole
+						if tt.chassis == member {
+							roles = []db.ClusterRole{db.ClusterRoleOVNChassis}
+						}
+
+						err := tx.UpdateNodeRoles(id, roles)
+						if err != nil {
+							return err
+						}
+					}
+
+					memberState := db.ClusterMemberStateCreated
+					if tt.evacuated {
+						memberState = db.ClusterMemberStateEvacuated
+					}
+
+					_, err := tx.Tx().ExecContext(ctx, `UPDATE nodes SET state = ? WHERE id = 1`, memberState)
+					return err
+				})
+				require.NoError(t, err)
+				t.Setenv("OVN_TEST_FAIL_ADD", "")
+				if tt.fail {
+					t.Setenv("OVN_TEST_FAIL_ADD", "1")
+				}
+
+				err = os.WriteFile(logPath, nil, 0o600)
+				require.NoError(t, err)
+				err = tt.apply()
+				if tt.fail {
+					require.ErrorContains(t, err, "injected NAT error")
+					return
+				}
+
+				require.NoError(t, err)
+				log, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				output := string(log)
+				require.Contains(t, output, "dnat_and_snat\n192.0.2.10\n10.0.0.2\n")
+				require.Contains(t, output, "dnat_and_snat\n2001:db8::10\nfd42::2\n")
+				port := string(n.getInstanceDevicePortName("test-uuid", "eth0"))
+				if tt.distributed {
+					require.Contains(t, output, "\n"+port+"\n00:16:3e:01:02:03\n")
+				} else {
+					require.NotContains(t, output, "\n"+port+"\n")
+				}
+			})
+		}
+
+		err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			_, err := tx.Tx().ExecContext(ctx, `UPDATE instances SET node_id = ? WHERE name = 'c1'`, remoteID)
+			return err
+		})
+		require.NoError(t, err)
+		err = os.WriteFile(logPath, nil, 0o600)
+		require.NoError(t, err)
+		require.NoError(t, n.forwardNATUpdateForLocalInstances())
+		log, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		require.Empty(t, log)
+
+		err = cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			_, err := tx.Tx().ExecContext(ctx, `UPDATE instances SET node_id = 1 WHERE name = 'c1'`)
+			return err
+		})
+		require.NoError(t, err)
+		otherNetwork := n
+		otherNetwork.id++
+		require.NoError(t, otherNetwork.forwardNATUpdateForLocalInstances())
+		log, err = os.ReadFile(logPath)
+		require.NoError(t, err)
+		require.Empty(t, log)
+	})
 
 	tests := []struct {
 		name      string
@@ -929,10 +1369,97 @@ func TestForwardNATApply(t *testing.T) {
 		require.ErrorContains(t, err, "Forward state keeps changing")
 	})
 
-	t.Run("routed ingress cleanup preserves NAT forwards only", func(t *testing.T) {
+	t.Run("ingress changes reconcile existing NAT forwards", func(t *testing.T) {
+		t.Setenv("OVN_TEST_PORT_ADDRESSES", "10.0.0.2 fd42::2")
+		err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			_, err := tx.Tx().ExecContext(ctx, `UPDATE instances_config SET value = '00:16:3e:01:02:03' WHERE key = 'volatile.eth0.hwaddr'`)
+			return err
+		})
+		require.NoError(t, err)
+
+		for _, tt := range []struct {
+			name string
+			mode string
+			fail bool
+		}{
+			{name: "routed", mode: "routed"},
+			{name: "l2proxy", mode: "l2proxy"},
+			{name: "default"},
+			{name: "OVN failure", fail: true},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				clearNATState(t)
+				t.Setenv("OVN_TEST_ROUTER_NAT", "[]")
+				t.Setenv("OVN_TEST_NAT_ROWS", "")
+				err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+					_, err := tx.Tx().ExecContext(ctx, `DELETE FROM networks_config WHERE network_id = ? AND key = 'ovn.ingress_mode'`, uplinkID)
+					if err != nil {
+						return err
+					}
+
+					if tt.mode != "" {
+						_, err = tx.Tx().ExecContext(ctx, `INSERT INTO networks_config (network_id, key, value) VALUES (?, 'ovn.ingress_mode', ?)`, uplinkID, tt.mode)
+					}
+
+					return err
+				})
+				require.NoError(t, err)
+				if tt.fail {
+					t.Setenv("OVN_TEST_FAIL_ADD", "1")
+				}
+
+				err = os.WriteFile(logPath, nil, 0o600)
+				require.NoError(t, err)
+				err = n.handleDependencyChange("uplink", map[string]string{"ovn.ingress_mode": tt.mode}, []string{"ovn.ingress_mode"})
+				if tt.fail {
+					require.ErrorContains(t, err, "injected NAT error")
+					return
+				}
+
+				require.NoError(t, err)
+				log, err := os.ReadFile(logPath)
+				require.NoError(t, err)
+				output := string(log)
+				require.Contains(t, output, "dnat_and_snat\n192.0.2.10\n10.0.0.2\n")
+				require.Contains(t, output, "dnat_and_snat\n2001:db8::10\nfd42::2\n")
+				port := string(n.getInstanceDevicePortName("test-uuid", "eth0"))
+				if tt.mode == "routed" {
+					require.NotContains(t, output, "\n"+port+"\n")
+				} else {
+					require.Contains(t, output, "\n"+port+"\n00:16:3e:01:02:03\n")
+				}
+			})
+		}
+
+		err = os.WriteFile(logPath, nil, 0o600)
+		require.NoError(t, err)
+		require.NoError(t, n.handleDependencyChange("uplink", nil, []string{"bridge.mtu"}))
+		log, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		require.Empty(t, log)
+	})
+
+	t.Run("routed ingress cleanup preserves remote NAT forwards only", func(t *testing.T) {
 		clearNATState(t)
+		err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+			remoteID, err := tx.CreateNode("remote-ingress", "127.0.0.1:8445")
+			if err != nil {
+				return err
+			}
+
+			_, err = tx.Tx().ExecContext(ctx, `UPDATE instances SET node_id = ? WHERE name = 'c1'`, remoteID)
+			return err
+		})
+		require.NoError(t, err)
+		defer func() {
+			err := cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+				_, err := tx.Tx().ExecContext(ctx, `UPDATE instances SET node_id = 1 WHERE name = 'c1'`)
+				return err
+			})
+			require.NoError(t, err)
+		}()
 		t.Setenv("OVN_TEST_INGRESS_CLEANUP", "1")
-		err := os.WriteFile(logPath, nil, 0o600)
+		err = os.WriteFile(logPath, nil, 0o600)
 		require.NoError(t, err)
 
 		err = n.handleDependencyChange("uplink", map[string]string{"ovn.ingress_mode": "routed"}, []string{"ovn.ingress_mode"})

@@ -1841,6 +1841,38 @@ EOF
   lxc network forward set "${network}" "${listen4}" description="NAT forward" --property
   assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
 
+  sub_test "Reapply NAT forwards after running and stopped NIC IP changes and instance start"
+  lxc profile device set "${profile}" eth0 ipv4.address=10.42.0.12 ipv6.address=fd42:4242:4242:1515::12
+  assert_forward_nat "${listen4}" 10.42.0.12 "${port}" "${mac}"
+  assert_forward_nat "${listen6}" fd42:4242:4242:1515::12 "${port}" "${mac}"
+  [ "$(ovn-nbctl --format=csv --no-headings --data=bare --columns=_uuid find nat "external_ip=\"${listen4}\"")" = "${nat_uuid}" ]
+  lxc stop nat-c1 --force
+  lxc profile device set "${profile}" eth0 ipv4.address=10.42.0.13 ipv6.address=fd42:4242:4242:1515::13
+  assert_forward_nat "${listen4}" 10.42.0.13 "${port}" "${mac}"
+  assert_forward_nat "${listen6}" fd42:4242:4242:1515::13 "${port}" "${mac}"
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen4}"
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen6}"
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat_absent "${listen6}"
+  lxc start nat-c1
+  assert_forward_nat "${listen4}" 10.42.0.13 "${port}" "${mac}"
+  assert_forward_nat "${listen6}" fd42:4242:4242:1515::13 "${port}" "${mac}"
+  lxc profile device set "${profile}" eth0 "ipv4.address=${address4}" "ipv6.address=${address6}"
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+
+  sub_test "Reapply NAT forwards for stopped instances after network start"
+  lxc stop nat-c1 --force
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen4}"
+  ovn-nbctl lr-nat-del "${router}" dnat_and_snat "${listen6}"
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat_absent "${listen6}"
+  shutdown_lxd "${LXD_DIR}"
+  respawn_lxd "${LXD_DIR}" true
+  assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+  lxc start nat-c1
+
   expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv4' \
     lxc network forward create "${network}" 192.0.2.11 target_instance=nat-c1 target_device=eth0
   expect_forward_nat_failure 'Instance "nat-c1" device "eth0" already has a forward for ipv6' \
@@ -1872,16 +1904,25 @@ EOF
     jq --exit-status --arg listen "${listen4}" --arg target "${address4}" '.data[0][0] == ["map", [[$listen, $target]]]'
   ovn-nbctl get logical_router "${router}" load_balancer | grep -wF "${lb_uuid}"
   ovn-nbctl get logical_switch "lxd-net${network_id}-ls-int" load_balancer | grep -wF "${lb_uuid}"
+
+  sub_test "Remove stale NAT rules for LB-mode forwards on network start"
+  ovn-nbctl lr-nat-add "${router}" dnat_and_snat "${listen4}" "${address4}"
+  shutdown_lxd "${LXD_DIR}"
+  respawn_lxd "${LXD_DIR}" true
+  assert_forward_nat_absent "${listen4}"
+  assert_forward_nat "${listen6}" "${address6}" "${port}" "${mac}"
+  ovn-nbctl get logical_router "${router}" load_balancer | grep -wF "${lb_uuid}"
+
   lxc network forward set "${network}" "${listen4}" target_address= target_instance=nat-c1 target_device=eth0
   assert_forward_nat "${listen4}" "${address4}" "${port}" "${mac}"
   assert_forward_nat_lb_count 0
 
-  sub_test "Preserve forwards across ingress changes and reject overlapping external routes"
+  sub_test "Reconcile forward placement across ingress changes and reject overlapping external routes"
   lxc config device set nat-c2 eth0 ipv4.routes.external=192.0.2.50/32 ipv6.routes.external=2001:db8:1::50/128
   for mode in routed l2proxy; do
     anycast=false
-    expected_port="${port2}"
-    expected_mac="${mac2}"
+    expected_port="${port}"
+    expected_mac="${mac}"
     if [ "${mode}" = "routed" ]; then
       anycast=true
       expected_port=""
@@ -1889,14 +1930,17 @@ EOF
     fi
 
     lxc network set "${uplink}" ovn.ingress_mode="${mode}" ipv4.routes.anycast="${anycast}" ipv6.routes.anycast="${anycast}"
-    ovn-nbctl --format=json --columns=type,logical_ip find nat "external_ip=\"${listen4}\"" |
-      jq --exit-status --arg ip "${address4}" '.data == [["dnat_and_snat", $ip]]'
-    ovn-nbctl --format=json --columns=type,logical_ip find nat "external_ip=\"${listen6}\"" |
-      jq --exit-status --arg ip "${address6}" '.data == [["dnat_and_snat", $ip]]'
+    assert_forward_nat "${listen4}" "${address4}" "${expected_port}" "${expected_mac}"
+    assert_forward_nat "${listen6}" "${address6}" "${expected_port}" "${expected_mac}"
     expect_forward_nat_failure "External route \"${listen4}/32\" overlaps with an instance-targeted network forward" \
       lxc config device set nat-c2 eth0 "ipv4.routes.external=${listen4}/32"
     expect_forward_nat_failure "External route \"${listen6}/128\" overlaps with an instance-targeted network forward" \
       lxc config device set nat-c2 eth0 "ipv6.routes.external=${listen6}/128"
+
+    if [ "${mode}" = "l2proxy" ]; then
+      expected_port="${port2}"
+      expected_mac="${mac2}"
+    fi
 
     lxc network forward create "${network}" 192.0.2.20 target_instance=nat-c2 target_device=eth0
     lxc network forward create "${network}" 2001:db8:1::20 target_instance=nat-c2 target_device=eth0

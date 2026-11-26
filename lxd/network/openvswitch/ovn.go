@@ -1824,7 +1824,7 @@ func (o *OVN) ChassisGroupChassisDelete(haChassisGroupName OVNChassisGroup, chas
 		}
 	}
 
-	// Check if chassis group exists. ovn-nbctl doesn't provide an "--if-exists" option for this.
+	// Look up the chassis references for this group.
 	output, err = o.nbctl("--no-headings", "--data=bare", "--columns=name,ha_chassis", "find", "ha_chassis_group", "name="+string(haChassisGroupName))
 	if err != nil {
 		return err
@@ -1840,7 +1840,8 @@ func (o *OVN) ChassisGroupChassisDelete(haChassisGroupName OVNChassisGroup, chas
 			for _, member := range members {
 				name, found := uuidToChassis[member]
 				if found && name == chassisID {
-					_, err := o.nbctl("ha-chassis-group-remove-chassis", string(haChassisGroupName), chassisID)
+					// Another member can remove this reference after the lookup.
+					_, err := o.nbctl("--if-exists", "remove", "ha_chassis_group", string(haChassisGroupName), "ha_chassis", member)
 					if err != nil {
 						return err
 					}
