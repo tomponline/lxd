@@ -1,0 +1,174 @@
+name: DPU agent snap
+
+on:
+  push:
+    branches:
+      - feat/dpu-agent
+    paths:
+      - '.github/workflows/dpu-agent-snap.yml'
+      - 'lxd-dpu-agent/**'
+      - 'shared/**'
+      - 'go.mod'
+      - 'go.sum'
+  pull_request:
+    branches:
+      - feat/dpu-agent
+    paths:
+      - '.github/workflows/dpu-agent-snap.yml'
+      - 'lxd-dpu-agent/**'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the built snaps to latest/edge.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  # Never cancel a run that may be uploading to the store.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          # BlueField DPUs are arm64, so this is the build that matters.
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup LXD
+        uses: canonical/setup-lxd@8c6a87bfb56aa48f3fb9b830baa18562d8bfd4ee # v1
+        timeout-minutes: 30
+        with:
+          channel: 6/stable
+
+      # Pin the version the way lxd's and microcloud's snap builds do. The
+      # build instance gets the tree without .git, so snapcraft cannot resolve
+      # "version: git" there.
+      - name: Set the snap version
+        working-directory: lxd-dpu-agent
+        run: |
+          set -eu
+          rev="$(git rev-parse --short=7 HEAD)"
+
+          # Fail unless exactly one `version: git` line exists, then replace it.
+          match_count="$(grep -cxF 'version: git' snapcraft.yaml || true)"
+          if [ "${match_count}" -ne 1 ]; then
+            echo "::error::Expected exactly one 'version: git' line in snapcraft.yaml, found ${match_count}."
+            exit 1
+          fi
+
+          sed -i -e "s/^version: git$/version: git-${rev}/" snapcraft.yaml
+          grep -x "version: git-${rev}" snapcraft.yaml
+
+      # The snap's base is core26 and the runners run 24.04. A managed build
+      # would not see the part's "source: ..", which is outside the snapcraft
+      # project directory, so pack in destructive mode inside a 26.04
+      # container that holds the whole tree.
+      - name: Start the build container
+        timeout-minutes: 15
+        run: |
+          set -eux
+          lxc launch ubuntu:26.04 build -c security.nesting=true
+          lxc exec build -- cloud-init status --wait || true
+          lxc exec build -- snap wait system seed.loaded
+          lxc exec build -- snap install --classic --channel=9.x/stable snapcraft
+
+          tar --exclude=.git -czf "${RUNNER_TEMP}/source.tar.gz" .
+          lxc file push "${RUNNER_TEMP}/source.tar.gz" build/root/source.tar.gz
+          lxc exec build -- sh -c 'mkdir /root/lxd && tar -xzf /root/source.tar.gz -C /root/lxd'
+
+      - name: Pack
+        run: |
+          set -eux
+          lxc exec build --cwd /root/lxd/lxd-dpu-agent -- snapcraft pack --destructive-mode --verbosity=verbose
+          for snap in $(lxc exec build -- sh -c 'ls /root/lxd/lxd-dpu-agent/*.snap'); do
+            lxc file pull "build${snap}" lxd-dpu-agent/
+          done
+          ls -l lxd-dpu-agent/*.snap
+
+      - name: Collect snapcraft logs
+        if: failure()
+        run: |
+          mkdir -p snapcraft-logs
+          lxc file pull -r build/root/.local/state/snapcraft/log/ snapcraft-logs/ || true
+
+      - name: Upload snapcraft logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-snapcraft-${{ matrix.arch }}
+          path: snapcraft-logs/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload snap artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lxd-dpu-agent-${{ matrix.arch }}
+          path: lxd-dpu-agent/*.snap
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to latest/edge
+    needs: build
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/feat/dpu-agent') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: snap-store
+    permissions:
+      contents: read
+    steps:
+      - name: Download snap artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lxd-dpu-agent-*
+          merge-multiple: true
+          path: snaps
+
+      - name: Install snapcraft
+        run: sudo snap install --classic --channel=9.x/stable snapcraft
+        timeout-minutes: 10
+
+      - name: Upload and release
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          set -eu
+          shopt -s nullglob
+          if [ -z "${SNAPCRAFT_STORE_CREDENTIALS}" ]; then
+            echo "::error::Secret SNAPCRAFT_STORE_CREDENTIALS is not set in the snap-store environment."
+            exit 1
+          fi
+
+          # Publish the exact snaps the build jobs produced, never a rebuild.
+          snaps=(snaps/*.snap)
+          if [ "${#snaps[@]}" -ne 2 ]; then
+            echo "::error::Expected an amd64 and an arm64 snap, found ${#snaps[@]}."
+            exit 1
+          fi
+
+          for snap in "${snaps[@]}"; do
+            echo "::group::Uploading ${snap}"
+            snapcraft upload --release=latest/edge "${snap}"
+            echo "::endgroup::"
+          done
