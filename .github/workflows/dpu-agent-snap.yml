@@ -151,7 +151,7 @@ jobs:
 
       - name: Upload and release
         env:
-          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.DPU_AGENT_SNAP_STORE }}
         run: |
           set -eu
           shopt -s nullglob
