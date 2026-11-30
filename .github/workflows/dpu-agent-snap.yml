@@ -8,6 +8,8 @@ on:
       - '.github/workflows/dpu-agent-snap.yml'
       - 'lxd-dpu-agent/**'
       - 'shared/**'
+      - 'test/**'
+      - 'Makefile'
       - 'go.mod'
       - 'go.sum'
   pull_request:
@@ -16,6 +18,11 @@ on:
     paths:
       - '.github/workflows/dpu-agent-snap.yml'
       - 'lxd-dpu-agent/**'
+      - 'shared/**'
+      - 'test/**'
+      - 'Makefile'
+      - 'go.mod'
+      - 'go.sum'
   workflow_dispatch:
     inputs:
       publish:
@@ -126,9 +133,109 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  test:
+    name: Test (${{ matrix.arch }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the built snap
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lxd-dpu-agent-${{ matrix.arch }}
+          path: snaps
+
+      - name: Install the built snap
+        run: |
+          set -euxo pipefail
+          shopt -s nullglob
+          snaps=(snaps/*.snap)
+          if [ "${#snaps[@]}" -ne 1 ]; then
+            echo "::error::Expected one DPU agent snap, found ${#snaps[@]}."
+            exit 1
+          fi
+
+          # The core26 snap requires snapd 2.75 or newer on the 24.04 runners.
+          sudo snap wait system seed.loaded
+          if snap list snapd >/dev/null 2>&1; then
+            sudo snap refresh snapd --channel=latest/stable
+          else
+            sudo snap install snapd --channel=latest/stable
+          fi
+
+          sudo snap install --dangerous "${snaps[0]}"
+
+      - name: Run snap-specific tests
+        run: sudo ./test/snap-dpu/configure.sh
+
+      - name: Install Go
+        uses: $/.github/actions/setup-go
+
+      - name: Install build dependencies
+        uses: $/.github/actions/install-lxd-builddeps
+
+      - name: Build or restore dqlite/liblxc dependencies
+        uses: $/.github/actions/cache-dqlite-liblxc
+        with:
+          export-env: true
+
+      - name: Install test dependencies
+        uses: $/.github/actions/install-lxd-runtimedeps
+
+      - name: Build LXD from the same revision as the snap
+        run: make lxd client test-binaries
+
+      - name: Run DPU integration tests against the installed snap
+        working-directory: test
+        run: |
+          set -euxo pipefail
+          gopath=$(go env GOPATH)
+
+          # The snap service may not have a /snap/bin launcher. Use snap run
+          # rather than the bare agent binary, while keeping the built LXD tools.
+          snap_bin=$(mktemp -d "${RUNNER_TEMP}/dpu-snap-bin.XXXXXX")
+          cat > "${snap_bin}/lxd-dpu-agent" <<'EOF'
+          #!/bin/sh
+          exec snap run lxd-dpu-agent "$@"
+          EOF
+          chmod +x "${snap_bin}/lxd-dpu-agent"
+          test_path="${snap_bin}:${gopath}/bin:${PATH}"
+          test "$(PATH="${test_path}" command -v lxd-dpu-agent)" = "${snap_bin}/lxd-dpu-agent"
+
+          echo 'root:1000000:1000000000' | sudo tee /etc/subuid /etc/subgid
+
+          # Use a temp directory visible to the strict snap for the agents' state.
+          # The regular DPU job covers member removal with the bare agent:
+          # snap run cannot find its tracking cgroup under ip netns exec.
+          sudo --preserve-env=GITHUB_ACTIONS,GITHUB_STEP_SUMMARY env \
+            "PATH=${test_path}" "GOPATH=${gopath}" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}" \
+            TMPDIR=/var/snap/lxd-dpu-agent/common LXD_VM_TESTS=0 LXD_BACKEND=dir \
+            LXD_SKIP_TESTS=dpu_remove_member \
+            ./main.sh group:dpu
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          sudo journalctl --no-pager -u snapd.service
+
   publish:
     name: Publish to latest/edge
-    needs: build
+    needs: test
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/feat/dpu-agent') ||
       (github.event_name == 'workflow_dispatch' && inputs.publish)
