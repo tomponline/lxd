@@ -5633,7 +5633,13 @@ test_clustering_link_auth() {
 
   BROKEN_TRUST_TOKEN="$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster link create broken_link --quiet | base64 -d | jq --exit-status '.secret |= . + "-broken"' | base64 --wrap=0)"
 
-  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_TWO_DIR}" lxc cluster link create broken_link --token "${BROKEN_TRUST_TOKEN}" 2>&1)" = "Error: Failed activating cluster link \"broken_link\" after trying 1 address(es): Remote cluster address \"${LXD_ONE_ADDR}\": Failed during search for pending identity: Failed finding a matching pending identity: No pending identities found with given secret" ]
+  local broken_link_error
+  if broken_link_error="$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_TWO_DIR}" lxc cluster link create broken_link --token "${BROKEN_TRUST_TOKEN}" 2>&1)"; then
+    echo "ERROR: Cluster link activation accepted an invalid trust token"
+    exit 1
+  fi
+
+  [ "${broken_link_error}" = "Error: Failed activating cluster link \"broken_link\" after trying 1 address(es): Remote cluster address \"${LXD_ONE_ADDR}\": Failed during search for pending identity: Invalid trust token" ]
 
   [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc cluster link list --format csv | grep -cF 'broken_link')" = 0 ]
   [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc auth identity list --format csv | grep -cF 'broken_link')" = 0 ]

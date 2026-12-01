@@ -161,7 +161,7 @@ func TestRemoveNode(t *testing.T) {
 	id, err := tx.CreateNode("rusp", "5.6.7.8:666")
 	require.NoError(t, err)
 
-	err = tx.RemoveNode(id)
+	err = tx.RemoveNode(t.Context(), id)
 	require.NoError(t, err)
 
 	_, err = tx.GetNodeByName(context.Background(), "buzz")

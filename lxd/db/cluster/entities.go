@@ -113,6 +113,7 @@ var entityTypes = map[entity.Type]entityTypeDBInfo{
 	entity.TypeClusterLink:           entityTypeClusterLink{},
 	entity.TypeReplicator:            entityTypeReplicator{},
 	entity.TypeImageRegistry:         entityTypeImageRegistry{},
+	entity.TypeClusterConstituent:    entityTypeClusterConstituent{},
 }
 
 const (
@@ -146,6 +147,7 @@ const (
 	entityTypeCodeClusterLink           int64 = 26
 	entityTypeCodeReplicator            int64 = 27
 	entityTypeCodeImageRegistry         int64 = 28
+	entityTypeCodeClusterConstituent    int64 = 29
 )
 
 var entityTypeByCode = map[int64]EntityType{

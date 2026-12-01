@@ -1,0 +1,51 @@
+name: lxd-dpu-agent
+base: core26
+assumes:
+  - snapd2.75
+version: git
+grade: stable
+summary: LXD DPU agent
+license: AGPL-3.0-only
+title: LXD DPU agent
+description: |-
+ The LXD DPU agent runs on a DPU in DPU mode.
+
+ It serves LXD over the DPU's OAM interface and manages the DPU's
+ scalable functions for the instances of its host.
+
+contact: lxd@lists.canonical.com
+issues: https://github.com/canonical/lxd/issues
+source-code: https://github.com/canonical/lxd
+website: https://ubuntu.com/lxd
+confinement: strict
+
+apps:
+  lxd-dpu-agent:
+    command: bin/lxd-dpu-agent
+    daemon: simple
+    install-mode: disable
+    restart-condition: on-failure
+    stop-timeout: 30s
+    plugs:
+      - network
+      - network-bind
+
+parts:
+  lxd-dpu-agent:
+    plugin: nil
+    source: ..
+    build-snaps:
+      - go/1.27/stable
+    override-build: |
+      set -eu
+
+      export GOTOOLCHAIN="local"
+
+      mkdir -p "${CRAFT_PART_INSTALL}/bin"
+      CGO_ENABLED=0 go build -trimpath -tags netgo -o "${CRAFT_PART_INSTALL}/bin/lxd-dpu-agent.bin" github.com/canonical/lxd/lxd-dpu-agent
+
+  wrapper:
+    plugin: dump
+    source: snap/local
+    organize:
+      agent-wrapper: bin/lxd-dpu-agent

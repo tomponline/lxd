@@ -1676,7 +1676,7 @@ func Purge(c *db.Cluster, name string) error {
 			return fmt.Errorf("Failed clearing member %q: %w", name, err)
 		}
 
-		err = tx.RemoveNode(node.ID)
+		err = tx.RemoveNode(ctx, node.ID)
 		if err != nil {
 			return fmt.Errorf("Failed removing member %q: %w", name, err)
 		}

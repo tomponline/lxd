@@ -172,6 +172,12 @@ type Daemon struct {
 	// internalSecrets holds the current in-memory value of the secrets
 	internalSecrets   dbCluster.AuthSecrets
 	internalSecretsMu sync.Mutex
+
+	// Cached health checks for the constituents owned by this member.
+	constituentHealthMu      sync.Mutex
+	constituentHealthResults map[string]constituentHealthResult
+	constituentHealthQueue   time.Duration
+	constituentProbeConns    map[string]constituentProbeConn
 }
 
 // DaemonConfig holds configuration values for Daemon.
@@ -1171,6 +1177,8 @@ func (d *Daemon) init() (err error) {
 	d.startStopLock.Lock()
 	defer d.startStopLock.Unlock()
 
+	d.resetConstituentHealth()
+
 	defer func() {
 		if err != nil {
 			// Use context.Background() rather than d.shutdownCtx because a shutdown
@@ -2016,6 +2024,9 @@ func (d *Daemon) init() (err error) {
 	}
 
 	d.tasks = task.NewGroup()
+
+	// Check the health of the constituents owned by this member.
+	d.tasks.Add(d.constituentHealthTask())
 
 	// FIXME: There's no hard reason for which we should not run these
 	//        tasks in mock mode. However it requires that we tweak them so

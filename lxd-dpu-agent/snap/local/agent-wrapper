@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+state_dir="$(snapctl get state-dir 2>/dev/null || true)"
+
+if [ -n "${state_dir}" ]; then
+  set -- --state-dir "${state_dir}" "$@"
+fi
+
+exec "${SNAP}/bin/lxd-dpu-agent.bin" "$@"

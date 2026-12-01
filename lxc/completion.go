@@ -267,6 +267,9 @@ var topLevelInstanceServerResourceNameFuncs = map[string]func(server lxd.Instanc
 	"cluster_link": func(server lxd.InstanceServer) ([]string, error) {
 		return server.GetClusterLinkNames()
 	},
+	"constituent": func(server lxd.InstanceServer) ([]string, error) {
+		return server.GetClusterConstituentNames()
+	},
 	"replicator": func(server lxd.InstanceServer) ([]string, error) {
 		return server.GetReplicatorNames()
 	},

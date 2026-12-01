@@ -108,6 +108,10 @@ func (c *cmdCluster) command() *cobra.Command {
 	clusterLinkCmd := cmdClusterLink{global: c.global, cluster: c}
 	cmd.AddCommand(clusterLinkCmd.command())
 
+	// Constituent
+	clusterConstituentCmd := cmdClusterConstituent{global: c.global, cluster: c}
+	cmd.AddCommand(clusterConstituentCmd.command())
+
 	// Workaround for subcommand usage errors. See: https://github.com/spf13/cobra/issues/706
 	cmd.Args = cobra.NoArgs
 	cmd.Run = func(cmd *cobra.Command, args []string) { _ = cmd.Usage() }

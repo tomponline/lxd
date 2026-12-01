@@ -159,6 +159,7 @@ const (
 	ReplicatorRunMirror
 	InstanceNBDExport
 	VolumeNBDImport
+	ConstituentAddToken
 
 	// upperBound is used only to enforce consistency in the package on init.
 	// Make sure it's always the last item in this list.
@@ -320,6 +321,8 @@ func (t Type) Description() string {
 		return "Cluster join token"
 	case CertificateAddToken:
 		return "Certificate add token"
+	case ConstituentAddToken:
+		return "Constituent add token"
 	case RemoveExpiredOIDCSessions:
 		return "Removing expired OIDC sessions"
 	case ImageUpload:
@@ -454,7 +457,7 @@ func (t Type) EntityType() entity.Type {
 		WarningsPruneResolved, ClusterMemberEvacuate, ClusterMemberRestore, LogsExpire, InstanceTypesUpdate,
 		BackupsExpire, SnapshotsExpire, ClusterJoinToken, CertificateAddToken, RenewServerCertificate,
 		ImagesUpdate, VolumeSnapshotsCreateScheduled, SnapshotsCreateScheduled, SynchronizeOperations,
-		RefreshClusterLinkVolatileAddresses, StoragePoolCreate, Wait, ImageRegistryCreate:
+		RefreshClusterLinkVolatileAddresses, StoragePoolCreate, Wait, ImageRegistryCreate, ConstituentAddToken:
 		return entity.TypeServer
 
 	// Project level operations.

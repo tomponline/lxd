@@ -1199,9 +1199,9 @@ func clusterLinkActivate(s *state.State, r *http.Request, req api.ClusterLinksPo
 	}
 
 	// Check there is a matching pending cluster link identity.
-	identifier, err := tlsIdentityTokenValidate(r.Context(), s, *trustToken)
+	identifier, err := tlsIdentityTokenValidate(r.Context(), s, *trustToken, api.IdentityTypeCertificateClusterLinkPending)
 	if err != nil {
-		return response.InternalError(fmt.Errorf("Failed during search for pending identity: %w", err))
+		return response.SmartError(fmt.Errorf("Failed during search for pending identity: %w", err))
 	}
 
 	if req.ClusterCertificate == "" {

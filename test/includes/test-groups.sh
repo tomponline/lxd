@@ -72,6 +72,18 @@ readonly test_group_cluster_cephfs=(
     "clustering_storage_cephfs"
 )
 
+readonly test_group_dpu=(
+    "dpu_add"
+    "dpu_remove"
+    "dpu_join_validation"
+    "dpu_agent_init"
+    "dpu_constituent_config"
+    "dpu_trust_established"
+    "dpu_agent_unreachable"
+    "dpu_agent_restart"
+    "dpu_remove_member"
+)
+
 readonly test_group_replicator_storage=(
     "clustering_replicator_basic"
     "clustering_replicator_scheduled"
@@ -325,6 +337,7 @@ readonly test_group_all=(
     "${test_group_cluster[@]}"
     "${test_group_cluster_storage[@]}"
     "${test_group_cluster_cephfs[@]}"
+    "${test_group_dpu[@]}"
     "${test_group_replicator_storage[@]}"
     "${test_group_instance[@]}"
     "${test_group_image[@]}"

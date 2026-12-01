@@ -92,6 +92,9 @@ const (
 
 	// identityTypeBearerInitialUIPending is the code for [api.IdentityTypeBearerTokenInitialUIPending].
 	identityTypeBearerInitialUIPending int64 = 16
+
+	identityTypeCertificateConstituent        int64 = 17
+	identityTypeCertificateConstituentPending int64 = 18
 )
 
 // types is a slice of all identity types that implement the [Type] interface.
@@ -101,6 +104,8 @@ var types = []Type{
 	CertificateClientPending{},
 	CertificateClientClusterLink{},
 	CertificateClientClusterLinkPending{},
+	CertificateConstituent{},
+	CertificateConstituentPending{},
 	CertificateClientRestricted{},
 	CertificateClientUnrestricted{},
 	CertificateMetricsRestricted{},
