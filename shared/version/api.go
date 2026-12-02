@@ -522,6 +522,8 @@ var APIExtensions = []string{
 	"instance_boot_network_family",
 	"instance_nic_p2p_peer",
 	"instance_nic_p2p_peer_hotplug",
+	"cluster_constituents",
+	"network_forward_instance_nat",
 }
 
 func init() {

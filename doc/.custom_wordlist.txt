@@ -81,6 +81,7 @@ discoverability
 DNS
 DNSSEC
 DoS
+DPUs
 Dqlite
 DRM
 EB

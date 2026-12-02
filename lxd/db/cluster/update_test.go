@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
@@ -41,6 +42,39 @@ func TestUpdateFromV0(t *testing.T) {
 	var sqliteErr sqlite3.Error
 	require.ErrorAs(t, err, &sqliteErr)
 	require.Equal(t, sqlite3.ErrConstraintUnique, sqliteErr.ExtendedCode)
+}
+
+func TestPendingTLSIdentityLookupByType(t *testing.T) {
+	ctx := t.Context()
+	conn, err := sql.Open("sqlite3", ":memory:")
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	_, err = Schema().Ensure(conn)
+	require.NoError(t, err)
+	tx, err := conn.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+
+	const secret = "shared-secret"
+	for _, typ := range []IdentityType{api.IdentityTypeCertificateClientPending, api.IdentityTypeCertificateConstituentPending} {
+		id, err := query.Create(ctx, tx, IdentitiesRow{
+			AuthMethod: api.AuthenticationMethodTLS,
+			Type:       typ,
+			Identifier: string(typ),
+			Name:       string(typ),
+			Metadata:   `{"secret":"shared-secret"}`,
+		})
+		require.NoError(t, err)
+		row, err := GetPendingTLSIdentityByTypeAndTokenSecret(ctx, tx, typ, secret)
+		require.NoError(t, err)
+		require.Equal(t, id, row.ID)
+	}
+
+	client, err := GetPendingTLSIdentityByTypeAndTokenSecret(ctx, tx, api.IdentityTypeCertificateClientPending, secret)
+	require.NoError(t, err)
+	require.Equal(t, IdentityType(api.IdentityTypeCertificateClientPending), client.Type)
+	_, err = GetPendingTLSIdentityByTypeAndTokenSecret(ctx, tx, api.IdentityTypeCertificateClusterLinkPending, secret)
+	require.True(t, api.StatusErrorCheck(err, http.StatusNotFound), "%v", err)
 }
 
 func TestUpdateFromV1_Certificates(t *testing.T) {
@@ -1031,6 +1065,74 @@ INSERT INTO secrets (entity_type, entity_id, type, value) SELECT 24, id, 2, 'ini
 	err = db.QueryRowContext(t.Context(), `SELECT type FROM identities WHERE identifier = ?`, "019d6c4f-bf62-7bb8-a1d2-000000000008").Scan(&identityType)
 	require.NoError(t, err)
 	require.Equal(t, IdentityType(api.IdentityTypeBearerTokenInitialUI), identityType)
+}
+
+func TestNetworkForwardInstanceSchema(t *testing.T) {
+	seed := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+
+		_, err := db.Exec(`
+INSERT INTO projects (name, description) VALUES ('forward-test', '');
+INSERT INTO nodes (name, description, address, schema, api_extensions, arch) VALUES ('forward-test', '', 'forward-test', 1, 1, 1);
+INSERT INTO networks (project_id, name, description) VALUES ((SELECT id FROM projects WHERE name = 'forward-test'), 'ovn0', '');
+INSERT INTO instances (node_id, name, architecture, type, description, project_id)
+	VALUES ((SELECT id FROM nodes WHERE name = 'forward-test'), 'c1', 1, 0, '', (SELECT id FROM projects WHERE name = 'forward-test'));
+INSERT INTO networks_forwards (network_id, listen_address, description, ports)
+	VALUES ((SELECT id FROM networks WHERE name = 'ovn0'), '192.0.2.10', '', '[]');
+`)
+		require.NoError(t, err)
+	}
+
+	for _, path := range []string{"upgrade", "fresh"} {
+		t.Run(path, func(t *testing.T) {
+			var db *sql.DB
+			var err error
+			if path == "upgrade" {
+				db, err = Schema().ExerciseUpdate(93, func(db *sql.DB) {
+					seed(t, db)
+				})
+				require.NoError(t, err)
+			} else {
+				db, err = sql.Open("sqlite3", ":memory:?_foreign_keys=1")
+				require.NoError(t, err)
+				_, err = Schema().Ensure(db)
+				require.NoError(t, err)
+				seed(t, db)
+			}
+
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			_, err = db.Exec(`
+INSERT INTO networks_forwards_instances (network_forward_id, instance_id, device_name)
+	VALUES ((SELECT id FROM networks_forwards WHERE listen_address = '192.0.2.10'), (SELECT id FROM instances WHERE name = 'c1'), 'eth0')
+`)
+			require.NoError(t, err)
+
+			_, err = db.Exec(`
+INSERT INTO networks_forwards_instances (network_forward_id, instance_id, device_name)
+	VALUES ((SELECT id FROM networks_forwards WHERE listen_address = '192.0.2.10'), (SELECT id FROM instances WHERE name = 'c1'), 'eth1')
+`)
+			require.Error(t, err)
+
+			_, err = db.Exec(`UPDATE networks_forwards_instances SET instance_id = -1`)
+			require.Error(t, err)
+
+			_, err = db.Exec(`UPDATE networks_forwards_instances SET network_forward_id = -1`)
+			require.Error(t, err)
+
+			_, err = db.Exec(`DELETE FROM instances WHERE name = 'c1'`)
+			require.NoError(t, err)
+
+			var count int
+			err = db.QueryRow(`SELECT COUNT(*) FROM networks_forwards_instances`).Scan(&count)
+			require.NoError(t, err)
+			require.Zero(t, count)
+
+			err = db.QueryRow(`SELECT COUNT(*) FROM networks_forwards WHERE listen_address = '192.0.2.10'`).Scan(&count)
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
+		})
+	}
 }
 
 func TestUpdateFromV91(t *testing.T) {

@@ -178,6 +178,66 @@ func (c ClusterLinkRow) UpdateStmt() string {
 	return "UPDATE cluster_links SET identity_id = ?, name = ?, description = ?, type = ? "
 }
 
+// TableName returns the table name for [ConstituentRow] entities.
+func (c ConstituentRow) TableName() string {
+	return "constituents"
+}
+
+// SelectColumns returns a slice of column names for [ConstituentRow] entities.
+func (c ConstituentRow) SelectColumns() []string {
+	return []string{
+		"constituents.id",
+		"constituents.type",
+		"constituents.member_id",
+		"constituents.name",
+		"constituents.address",
+		"constituents.identity_id",
+	}
+}
+
+// Joins returns a slice of join expressions for [ConstituentRow].
+func (c ConstituentRow) Joins() []string {
+	return []string{}
+}
+
+// ScanArgs implements [query.ScanArger] for [ConstituentRow].
+// This returns references to struct fields in definition order.
+func (c *ConstituentRow) ScanArgs() []any {
+	return []any{&c.ID, &c.Type, &c.MemberID, &c.Name, &c.Address, &c.IdentityID}
+}
+
+// CreateValues returns a list of values from [ConstituentRow] entities matching the bind arguments in [CreateStmt].
+func (c ConstituentRow) CreateValues() []any {
+	return []any{c.Type, c.MemberID, c.Name, c.Address, c.IdentityID}
+}
+
+// UpdateValues returns a list of values from [ConstituentRow] entities matching the columns in [UpdateStmt].
+func (c ConstituentRow) UpdateValues() []any {
+	return []any{c.Type, c.MemberID, c.Name, c.Address, c.IdentityID}
+}
+
+// PKColumns returns the column names for the primary key of a [ConstituentRow] entity used during an update.
+// The returned slice must have the same number of elements as PKValues.
+func (c ConstituentRow) PKColumns() []string {
+	return []string{"id"}
+}
+
+// PKValues returns the values for the primary key of a [ConstituentRow] entity used during an update.
+// The returned slice must have the same number of elements as PKColumns.
+func (c ConstituentRow) PKValues() []any {
+	return []any{c.ID}
+}
+
+// CreateStmt returns a query that creates a [ConstituentRow] entity.
+func (c ConstituentRow) CreateStmt() string {
+	return "INSERT INTO constituents (type, member_id, name, address, identity_id) VALUES (?, ?, ?, ?, ?)"
+}
+
+// UpdateStmt returns a query that updates a [ConstituentRow] by primary key.
+func (c ConstituentRow) UpdateStmt() string {
+	return "UPDATE constituents SET type = ?, member_id = ?, name = ?, address = ?, identity_id = ? "
+}
+
 // TableName returns the table name for [IdentitiesRow] entities.
 func (i IdentitiesRow) TableName() string {
 	return "identities"

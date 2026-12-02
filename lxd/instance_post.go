@@ -19,6 +19,7 @@ import (
 	"github.com/canonical/lxd/lxd/db/operationtype"
 	"github.com/canonical/lxd/lxd/instance"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/request"
@@ -833,7 +834,7 @@ func instancePostClusteringMigrate(s *state.State, srcPool storagePools.Pool, sr
 		}
 	}
 
-	run := func(ctx context.Context, op *operations.Operation) error {
+	run := func(ctx context.Context, op *operations.Operation) (err error) {
 		networkCert := s.Endpoints.NetworkCert()
 
 		// Connect to the destination member, i.e. the member to migrate the instance to.
@@ -1015,6 +1016,11 @@ func instancePostClusteringMigrate(s *state.State, srcPool storagePools.Pool, sr
 			return err
 		}
 
+		// Reconcile after the location commit even if source cleanup or destination start fails.
+		defer func() {
+			err = errors.Join(err, network.UpdateInstanceForwards(context.WithoutCancel(ctx), s, srcInst.ID()))
+		}()
+
 		// Cleanup instance paths on source member if using remote shared storage.
 		if srcPool.Driver().Info().Remote {
 			err = srcPool.CleanupInstancePaths(srcInst, nil)
@@ -1093,7 +1099,7 @@ func instancePostClusteringMigrateWithRemoteStorage(s *state.State, srcPool stor
 		return nil, err
 	}
 
-	run := func(ctx context.Context, op *operations.Operation) error {
+	run := func(ctx context.Context, op *operations.Operation) (err error) {
 		projectName := srcInst.Project().Name
 		srcInstName := srcInst.Name()
 
@@ -1109,6 +1115,10 @@ func instancePostClusteringMigrateWithRemoteStorage(s *state.State, srcPool stor
 		if err != nil {
 			return fmt.Errorf("Failed relinking instance database data: %w", err)
 		}
+
+		defer func() {
+			err = errors.Join(err, network.UpdateInstanceForwards(context.WithoutCancel(ctx), s, srcInst.ID()))
+		}()
 
 		if srcInstName != finalName {
 			err = srcInst.Rename(ctx, finalName, true)

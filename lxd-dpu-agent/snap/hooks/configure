@@ -1,0 +1,4 @@
+#!/bin/sh
+
+# Allow snap set state-dir; the wrapper reads it on each invocation.
+exit 0

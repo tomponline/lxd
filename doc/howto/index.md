@@ -47,6 +47,7 @@ For production deployments, clusters of LXD servers help support higher loads. T
 /clustering
 /production-setup
 /howto/disaster_recovery
+Pair a DPU agent </howto/dpu_agent>
 ```
 
 ## Perform server administration

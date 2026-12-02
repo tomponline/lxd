@@ -254,6 +254,7 @@ jobs:
             /home/runner/go/bin/lxd-benchmark
             /home/runner/go/bin/lxd-client
             /home/runner/go/bin/lxd-convert
+            /home/runner/go/bin/lxd-dpu-agent
             /home/runner/go/bin/lxd-user
             /home/runner/go/bin/mini-acme
             /home/runner/go/bin/mini-loki
@@ -295,6 +296,8 @@ jobs:
             backends: all
           - group: cluster_cephfs
             backends: ceph
+          - group: dpu
+            backends: dir
           - group: replicator_storage
             backends: all
           - group: image

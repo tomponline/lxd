@@ -16,6 +16,7 @@ import (
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
 	"github.com/canonical/lxd/lxd/util"
+	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
 	"github.com/canonical/lxd/shared/version"
@@ -263,6 +264,11 @@ func networkForwardsPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	req.Normalise() // So we handle the request in normalised/canonical form.
+
+	err = networkForwardValidateProject(details.requestProject, req.NetworkForwardPut)
+	if err != nil {
+		return response.BadRequest(err)
+	}
 
 	n, err := network.LoadByName(s, effectiveProjectName, details.networkName)
 	if err != nil {
@@ -656,6 +662,10 @@ func networkForwardPut(d *Daemon, r *http.Request) response.Response {
 
 		// If config being updated via "patch" method, then merge all existing config with the keys that
 		// are present in the request config.
+		if req.Config == nil {
+			req.Config = make(map[string]string)
+		}
+
 		for k, v := range forward.Config {
 			_, ok := req.Config[k]
 			if !ok {
@@ -671,6 +681,11 @@ func networkForwardPut(d *Daemon, r *http.Request) response.Response {
 	}
 
 	req.Normalise() // So we handle the request in normalised/canonical form.
+
+	err = networkForwardValidateProject(details.requestProject, req)
+	if err != nil {
+		return response.BadRequest(err)
+	}
 
 	requestor, err := request.GetRequestor(r.Context())
 	if err != nil {
@@ -717,4 +732,12 @@ func networkForwardPut(d *Daemon, r *http.Request) response.Response {
 	}
 
 	return response.OperationResponse(op)
+}
+
+func networkForwardValidateProject(project api.Project, forward api.NetworkForwardPut) error {
+	if (forward.Config["target_instance"] != "" || forward.Config["target_device"] != "") && shared.IsFalseOrEmpty(project.Config["features.networks"]) {
+		return fmt.Errorf("Project %q requires features.networks=true", project.Name)
+	}
+
+	return nil
 }

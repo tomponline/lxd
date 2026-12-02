@@ -79,6 +79,11 @@ lxd-agent:
 	CGO_ENABLED=0 go install -v -trimpath $(COVER) -tags agent,netgo ./lxd-agent
 	@echo "$@ built successfully"
 
+.PHONY: lxd-dpu-agent
+lxd-dpu-agent:
+	CGO_ENABLED=0 go install -v -trimpath $(COVER) -tags netgo ./lxd-dpu-agent
+	@echo "$@ built successfully"
+
 .PHONY: lxd-metadata
 lxd-metadata:
 	CGO_ENABLED=0 go install -v -trimpath $(COVER) -tags lxd-metadata ./lxd/lxd-metadata
@@ -125,7 +130,7 @@ sysinfo:
 	@echo "$@ built successfully"
 
 .PHONY: test-binaries
-test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo
+test-binaries: devlxd-client lxd-client fuidshift mini-acme mini-loki mini-oidc sysinfo lxd-dpu-agent
 	@echo "$@ built successfully"
 
 .PHONY: dqlite

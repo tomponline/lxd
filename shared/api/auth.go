@@ -68,6 +68,12 @@ const (
 
 	// IdentityTypeCertificateClusterLinkPending represents cluster links for which a token has been issued but who have not yet authenticated with a linked LXD cluster.
 	IdentityTypeCertificateClusterLinkPending = "Cluster link certificate (pending)"
+
+	// IdentityTypeCertificateConstituent represents the TLS identity of a joined constituent.
+	IdentityTypeCertificateConstituent = "Constituent certificate"
+
+	// IdentityTypeCertificateConstituentPending represents a constituent for which a join token has been issued.
+	IdentityTypeCertificateConstituentPending = "Constituent certificate (pending)"
 )
 
 // WithEntitlements is meant to be an embedded struct to API types eligible for entitlement enrichment,

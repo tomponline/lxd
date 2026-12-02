@@ -3623,15 +3623,36 @@ Possible values are `vxlan` and `gre`.
 ```
 
 <!-- config group network-bridge-network-conf end -->
+<!-- config group network-forward-forward-config start -->
+```{config:option} target_device network-forward-forward-config
+:required: "no"
+:shortdesc: "Target instance NIC device"
+:type: "string"
+The device must be a NIC connected to the network.
+Set this key together with `target_instance` for OVN network forwards.
+```
+
+```{config:option} target_instance network-forward-forward-config
+:required: "no"
+:shortdesc: "Instance to forward the whole listen address to"
+:type: "string"
+The instance must be in the network's project.
+Set this key together with `target_device` for OVN network forwards.
+```
+
+<!-- config group network-forward-forward-config end -->
 <!-- config group network-forward-forward-properties start -->
 ```{config:option} config network-forward-forward-properties
 :required: "no"
-:shortdesc: "User-provided free-form key/value pairs"
+:shortdesc: "Network forward configuration"
 :type: "string set"
-The only supported keys are `target_address` and `user.*` custom keys.
+The supported keys are `target_address`, `target_instance`, `target_device`, and `user.*` custom keys.
 
 The `target_address` key is for the default target address of the network forward.
 It must be an IP address within the subnet of the network the forward belongs to.
+
+For OVN networks, `target_instance` and `target_device` target the whole listen address at an instance NIC.
+They must be set together and cannot be combined with `target_address` or port specifications.
 ```
 
 ```{config:option} description network-forward-forward-properties

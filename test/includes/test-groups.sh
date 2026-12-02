@@ -36,6 +36,7 @@ readonly test_group_cluster=(
     "clustering_evacuation_restore_operations"
     "clustering_move"
     "clustering_instance_create"
+    "clustering_ovn_forward_nat"
     "clustering_remove_members"
     "clustering_autotarget"
     "clustering_upgrade"
@@ -71,6 +72,18 @@ readonly test_group_cluster_storage=(
 
 readonly test_group_cluster_cephfs=(
     "clustering_storage_cephfs"
+)
+
+readonly test_group_dpu=(
+    "dpu_add"
+    "dpu_remove"
+    "dpu_join_validation"
+    "dpu_agent_init"
+    "dpu_constituent_config"
+    "dpu_trust_established"
+    "dpu_agent_unreachable"
+    "dpu_agent_restart"
+    "dpu_remove_member"
 )
 
 readonly test_group_replicator_storage=(
@@ -165,6 +178,7 @@ readonly test_group_network=(
     "network_forward"
     "network_zone"
     "network_ovn"
+    "network_ovn_forward_nat"
 )
 
 readonly test_group_standalone=(
@@ -329,6 +343,7 @@ readonly test_group_all=(
     "${test_group_cluster[@]}"
     "${test_group_cluster_storage[@]}"
     "${test_group_cluster_cephfs[@]}"
+    "${test_group_dpu[@]}"
     "${test_group_replicator_storage[@]}"
     "${test_group_instance[@]}"
     "${test_group_image[@]}"

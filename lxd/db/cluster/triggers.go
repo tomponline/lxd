@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/canonical/lxd/lxd/identity"
 	"github.com/canonical/lxd/shared/entity"
 )
 
@@ -71,6 +72,19 @@ func applyTriggers(ctx context.Context, tx *sql.Tx) error {
 var globalTriggers = []triggerFunc{
 	triggerIdentitiesCertificatesAfterDelete,
 	triggerClusterLinksCertificatesAfterDelete,
+	triggerConstituentsAfterDelete,
+}
+
+func triggerConstituentsAfterDelete() (name string, stmt string) {
+	name = "constituents_after_delete"
+	stmt = fmt.Sprintf(`
+CREATE TRIGGER %s
+    AFTER DELETE ON constituents
+    BEGIN
+    DELETE FROM identities WHERE id = OLD.identity_id AND type = %d;
+    END;
+`, name, (identity.CertificateConstituent{}).Code())
+	return name, stmt
 }
 
 func triggerIdentitiesCertificatesAfterDelete() (name string, stmt string) {

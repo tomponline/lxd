@@ -63,6 +63,14 @@ func TestEntityPermissionURL_RoundTrip(t *testing.T) {
 			},
 		},
 		{
+			Name:     "Constituent",
+			URL:      "/1.0/cluster/constituents/dpu0",
+			WantType: TypeClusterConstituent,
+			WantArgs: map[string]string{
+				"name": "dpu0",
+			},
+		},
+		{
 			// TypeContainer is retained for internal database compatibility. The /1.0/containers route
 			// was removed in LXD 6.7; instances are now accessed via /1.0/instances.
 			Name:        "Container",

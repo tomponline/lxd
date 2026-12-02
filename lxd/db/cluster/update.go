@@ -137,6 +137,49 @@ var updates = map[int]schema.Update{
 	90: updateFromV89,
 	91: updateFromV90,
 	92: updateFromV91,
+	93: updateFromV92,
+}
+
+func updateFromV92(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+CREATE TABLE constituents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    type INTEGER NOT NULL,
+    member_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    address TEXT NOT NULL,
+    identity_id INTEGER NOT NULL,
+    UNIQUE (name),
+    UNIQUE (address),
+    UNIQUE (identity_id),
+    FOREIGN KEY (member_id) REFERENCES nodes (id) ON DELETE CASCADE,
+    FOREIGN KEY (identity_id) REFERENCES identities (id) ON DELETE CASCADE
+);
+CREATE TABLE constituents_config (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    constituent_id INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT,
+    UNIQUE (constituent_id, key),
+    FOREIGN KEY (constituent_id) REFERENCES constituents (id) ON DELETE CASCADE
+);
+
+CREATE TABLE networks_forwards_instances (
+	network_forward_id INTEGER PRIMARY KEY NOT NULL,
+	instance_id INTEGER NOT NULL,
+	device_name TEXT NOT NULL,
+	FOREIGN KEY (network_forward_id) REFERENCES networks_forwards (id) ON DELETE CASCADE,
+	FOREIGN KEY (instance_id) REFERENCES instances (id) ON DELETE CASCADE
+);
+
+CREATE INDEX networks_forwards_instances_instance_id_idx ON networks_forwards_instances (instance_id);
+
+`)
+	if err != nil {
+		return fmt.Errorf("Failed creating constituent tables: %w", err)
+	}
+
+	return nil
 }
 
 func updateFromV91(ctx context.Context, tx *sql.Tx) error {

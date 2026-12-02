@@ -124,6 +124,9 @@ const (
 
 	// TypeImageRegistry represents image registry resources.
 	TypeImageRegistry Type = "image_registry"
+
+	// TypeClusterConstituent represents constituent resources.
+	TypeClusterConstituent Type = "constituent"
 )
 
 const (
@@ -194,6 +197,7 @@ var entityTypes = map[Type]typeInfo{
 	TypeClusterLink:           clusterLink{},
 	TypeReplicator:            replicator{},
 	TypeImageRegistry:         imageRegistry{},
+	TypeClusterConstituent:    constituent{},
 }
 
 // metricsEntityTypes is the source of truth for which entity types can be used to categorize endpoints
@@ -215,6 +219,7 @@ var metricsEntityTypes = []Type{
 	TypeClusterLink,
 	TypeReplicator,
 	TypeImageRegistry,
+	TypeClusterConstituent,
 }
 
 // APIMetricsEntityTypes returns the list of entity types relevant for the API metrics.
@@ -667,5 +672,21 @@ func (imageRegistry) path() []string {
 }
 
 func (imageRegistry) pathArgNames() []string {
+	return []string{"name"}
+}
+
+type constituent struct {
+	typeInfoCommon
+}
+
+func (constituent) requiresProject() bool {
+	return false
+}
+
+func (constituent) path() []string {
+	return []string{"cluster", "constituents", pathPlaceholder}
+}
+
+func (constituent) pathArgNames() []string {
 	return []string{"name"}
 }

@@ -4674,6 +4674,234 @@ test_clustering_events() {
   kill_lxd "${LXD_FIVE_DIR}"
 }
 
+test_clustering_ovn_forward_nat() {
+  if ! ovn_enabled; then
+    export TEST_UNMET_REQUIREMENT="OVN not configured"
+    return
+  fi
+
+  if [ "${LXD_VM_TESTS}" = "0" ]; then
+    export TEST_UNMET_REQUIREMENT="VM tests disabled; live OVN evacuation requires a VM"
+    return
+  fi
+
+  local LXD_DIR member cert token address member_dir
+  local uplink="nat-uplink$$" network="nat-ovn$$" parent="natup$$" pool="nat-pool$$"
+  local network_id router listen="192.0.2.10" stay_listen="192.0.2.11" removed_listen="192.0.2.12"
+  local uuid mac port stay_uuid stay_mac stay_port boot_id rule_uuid vm_fingerprint remaining_instances
+  local -a member_dirs
+
+  assert_cluster_forward_nat() {
+    local listen_ip="${1}" logical_ip="${2}" logical_port="${3}" external_mac="${4}"
+    local rules rule_uuid
+    rules="$(ovn-nbctl --timeout=10 --format=json --columns=_uuid,type,logical_ip,logical_port,external_mac find nat "external_ip=\"${listen_ip}\"")"
+    if ! jq --exit-status --arg ip "${logical_ip}" --arg port "${logical_port}" --arg mac "${external_mac}" '
+        def scalar: if type == "array" and .[0] == "set" then .[1][0] // "" else . end;
+        .data | length == 1 and
+          .[0][1] == "dnat_and_snat" and .[0][2] == $ip and
+          (.[0][3] | scalar) == $port and (.[0][4] | scalar) == $mac' <<< "${rules}" >/dev/null; then
+      echo "ERROR: Unexpected NAT placement for ${listen_ip} (IP ${logical_ip}, port ${logical_port}, MAC ${external_mac}): ${rules}" >&2
+      exit 1
+    fi
+
+    rule_uuid="$(jq --exit-status --raw-output '.data[0][0][1]' <<< "${rules}")"
+    ovn-nbctl --timeout=10 get logical_router "${router}" nat | grep -wF "${rule_uuid}"
+  }
+
+  assert_nat_transition() (
+    local rule_uuid="${1}" port="${2}" mac="${3}" final_placement="${4}"
+    local monitor_fd monitor_pid
+    local -a tls=()
+    shift 4
+
+    if [[ "${LXD_OVN_NB_CONNECTION}" == ssl:* ]]; then
+      tls=(-p "${LXD_OVN_NB_CLIENT_KEY_FILE}" -c "${LXD_OVN_NB_CLIENT_CRT_FILE}" -C "${LXD_OVN_NB_CA_CRT_FILE}")
+    fi
+
+    # Subscribe before the operation so even a brief placement change is observed.
+    exec {monitor_fd}< <(exec ovsdb-client --timeout=600 --format=json --data=json "${tls[@]}" \
+      monitor "${LXD_OVN_NB_CONNECTION}" OVN_Northbound NAT logical_port,external_mac)
+    monitor_pid=$!
+    trap 'if kill -0 "${monitor_pid}" 2>/dev/null; then kill "${monitor_pid}"; fi; wait "${monitor_pid}" || true' EXIT
+
+    expect_nat_event() {
+      local action="${1}" expected_port="${2}" expected_mac="${3}" event row
+      local deadline=$((SECONDS + 60))
+      while [ "${SECONDS}" -lt "${deadline}" ] &&
+        IFS= read -r -t "$((deadline - SECONDS))" -u "${monitor_fd}" event; do
+        # Classic OVSDB monitor updates put the UUID on the old row only.
+        row="$(jq --exit-status --compact-output --arg uuid "${rule_uuid}" '
+          .data as $rows
+          | first(
+              range($rows | length) as $i
+              | $rows[$i]
+              | select(.[0] == $uuid)
+              | if .[1] == "old" then ($rows[$i + 1] // error("Missing new NAT row")) else . end
+            ) // []' <<< "${event}")"
+        if [ "${row}" = "[]" ]; then
+          continue
+        fi
+
+        if ! jq --exit-status --arg action "${action}" --arg port "${expected_port}" --arg mac "${expected_mac}" '
+          def scalar: if type == "array" and .[0] == "set" then .[1][0] // "" else . end;
+          .[1] == $action and (.[2] | scalar) == $port and (.[3] | scalar) == $mac' <<< "${row}" >/dev/null; then
+          echo "ERROR: Unexpected NAT event for ${rule_uuid} (expected ${action}, port ${expected_port}, MAC ${expected_mac}): ${row}" >&2
+          exit 1
+        fi
+
+        return
+      done
+
+      echo "ERROR: No ${action} event for NAT row ${rule_uuid} (port ${expected_port}, MAC ${expected_mac})" >&2
+      exit 1
+    }
+
+    expect_nat_event initial "${port}" "${mac}"
+    "$@"
+    expect_nat_event new "" ""
+    if [ "${final_placement}" = distributed ]; then
+      expect_nat_event new "${port}" "${mac}"
+    fi
+  )
+
+  sub_test "Set up a three-member LXD cluster sharing the host OVS"
+  # Sharing the host network namespace lets each daemon use the existing OVN
+  # loopback listener and uplink. This test checks northbound state, not traffic.
+  for member in node1 node2 node3; do
+    member_dir="$(mktemp -d -p "${TEST_DIR}" XXX)"
+    member_dirs+=("${member_dir}")
+    LXD_DIR="${member_dir}" spawn_lxd "${member_dir}" false
+    if [ "${member}" = "node1" ]; then
+      LXD_DIR="${member_dir}" lxc cluster enable "${member}"
+      cert="$(cert_to_yaml "${member_dir}/cluster.crt")"
+      continue
+    fi
+
+    address="$(< "${member_dir}/lxd.addr")"
+    token="$(LXD_DIR="${member_dirs[0]}" lxc cluster add --quiet "${member}")"
+    LXD_DIR="${member_dir}" lxd init --preseed <<EOF
+cluster:
+  enabled: true
+  server_name: ${member}
+  server_address: ${address}
+  cluster_address: $(< "${member_dirs[0]}/lxd.addr")
+  cluster_certificate: |
+${cert}
+  cluster_token: ${token}
+EOF
+  done
+
+  LXD_DIR="${member_dirs[0]}"
+  wait_all_members_online "${LXD_DIR}"
+  lxc config set images.auto_update_interval=0
+  setup_ovn
+
+  ip link add "${parent}" type dummy
+  for member in node1 node2 node3; do
+    lxc storage create "${pool}" dir --target "${member}"
+    lxc network create "${uplink}" --type=physical parent="${parent}" --target "${member}"
+  done
+  lxc storage create "${pool}" dir
+  lxc network create "${uplink}" --type=physical ovn.ingress_mode=l2proxy \
+    ipv4.gateway=192.0.2.1/24 ipv4.routes=192.0.2.0/24 ipv4.ovn.ranges=192.0.2.200-192.0.2.220
+  lxc network create "${network}" --type=ovn network="${uplink}" ipv4.address=10.42.0.1/24 ipv4.nat=true ipv6.address=none
+  ensure_import_testimage
+  ensure_import_ubuntu_vm_image
+
+  lxc launch ubuntu-vm nat-move --vm --target node2 --storage "${pool}" --network "${network}" \
+    -d eth0,ipv4.address=10.42.0.10 -d root,size="${SMALLEST_VM_ROOT_DISK}" \
+    -c limits.memory=384MiB -c migration.stateful=true -c cluster.evacuate=live-migrate
+  waitInstanceReady nat-move
+  boot_id="$(lxc exec nat-move -- cat /proc/sys/kernel/random/boot_id)"
+  vm_fingerprint="$(lxc config get nat-move volatile.base_image)"
+  network_id="$(lxd sql global --format csv "SELECT id FROM networks WHERE name = '${network}'")"
+  router="lxd-net${network_id}-lr"
+  uuid="$(lxc config get nat-move volatile.uuid)"
+  mac="$(lxc config get nat-move volatile.eth0.hwaddr)"
+  port="lxd-net${network_id}-instance-${uuid}-eth0"
+  lxc network forward create "${network}" "${listen}" target_instance=nat-move target_device=eth0
+  assert_cluster_forward_nat "${listen}" 10.42.0.10 "${port}" "${mac}"
+  rule_uuid="$(ovn-nbctl --format=json --columns=_uuid find nat "external_ip=\"${listen}\"" |
+    jq --exit-status --raw-output '.data[0][0][1]')"
+
+  sub_test "Centralize the forward when its member is no longer chassis-eligible"
+  assert_nat_transition "${rule_uuid}" "${port}" "${mac}" centralized lxc cluster role add node1 ovn-chassis
+  assert_cluster_forward_nat "${listen}" 10.42.0.10 "" ""
+
+  sub_test "Reconcile placement after moving a running instance to a chassis member"
+  [ "$(lxc list -f csv -c sL nat-move)" = "RUNNING,node2" ]
+  lxc move nat-move --target node1
+  waitInstanceReady nat-move
+  [ "$(lxc list -f csv -c sL nat-move)" = "RUNNING,node1" ]
+  [ "$(lxc exec nat-move -- cat /proc/sys/kernel/random/boot_id)" = "${boot_id}" ]
+  assert_cluster_forward_nat "${listen}" 10.42.0.10 "${port}" "${mac}"
+
+  sub_test "Centralize and then redistribute the same forward during live evacuation"
+  lxc cluster role add node2 ovn-chassis
+  lxc cluster group create nat-evacuation
+  lxc cluster group assign node2 default,nat-evacuation
+  lxc config set nat-move volatile.cluster.group=nat-evacuation
+
+  lxc launch testimage nat-stay --target node1 --storage "${pool}" --network "${network}" \
+    -d eth0,ipv4.address=10.42.0.11 -c cluster.evacuate=stop
+  stay_uuid="$(lxc config get nat-stay volatile.uuid)"
+  stay_mac="$(lxc config get nat-stay volatile.eth0.hwaddr)"
+  stay_port="lxd-net${network_id}-instance-${stay_uuid}-eth0"
+  lxc network forward create "${network}" "${stay_listen}" target_instance=nat-stay target_device=eth0
+  assert_cluster_forward_nat "${stay_listen}" 10.42.0.11 "${stay_port}" "${stay_mac}"
+
+  assert_nat_transition "${rule_uuid}" "${port}" "${mac}" distributed lxc cluster evacuate node1 --yes
+  waitInstanceReady nat-move
+  [ "$(lxc list -f csv -c sL nat-stay)" = "STOPPED,node1" ]
+  [ "$(lxc list -f csv -c sL nat-move)" = "RUNNING,node2" ]
+  [ "$(lxc exec nat-move -- cat /proc/sys/kernel/random/boot_id)" = "${boot_id}" ]
+  assert_cluster_forward_nat "${stay_listen}" 10.42.0.11 "" ""
+  assert_cluster_forward_nat "${listen}" 10.42.0.10 "${port}" "${mac}"
+
+  sub_test "Restore the member and check both forwards are distributed again"
+  lxc cluster restore node1 --force
+  [ "$(lxc list -f csv -c sL nat-stay)" = "RUNNING,node1" ]
+  [ "$(lxc list -f csv -c sL nat-move)" = "RUNNING,node1" ]
+  assert_cluster_forward_nat "${stay_listen}" 10.42.0.11 "${stay_port}" "${stay_mac}"
+  assert_cluster_forward_nat "${listen}" 10.42.0.10 "${port}" "${mac}"
+
+  sub_test "Force-remove an offline member without releasing its forward's listen address"
+  lxc init testimage nat-removed --target node3 --storage "${pool}" --network "${network}" -d eth0,ipv4.address=10.42.0.12
+  lxc network forward create "${network}" "${removed_listen}" target_instance=nat-removed target_device=eth0
+  LXD_DIR="${member_dirs[2]}" timeout -k 30 30 lxd shutdown
+  assert_cluster_forward_nat "${removed_listen}" 10.42.0.12 "" ""
+  lxc cluster remove node3 --force --yes
+  remaining_instances="$(lxc list -f csv -c n nat-removed)"
+  [ -z "${remaining_instances}" ]
+  lxc query "/1.0/networks/${network}/forwards/${removed_listen}" |
+    jq --exit-status --arg listen "${removed_listen}" '
+      .listen_address == $listen and
+      (.config.target_instance // "") == "" and (.config.target_device // "") == ""'
+  ovn-nbctl --format=json --columns=external_ip find nat "external_ip=\"${removed_listen}\"" |
+    jq --exit-status '.data | length == 0'
+  assert_cluster_forward_nat "${listen}" 10.42.0.10 "${port}" "${mac}"
+
+  lxc delete --force nat-move nat-stay
+  lxc network forward delete "${network}" "${removed_listen}"
+  lxc network forward delete "${network}" "${stay_listen}"
+  lxc network forward delete "${network}" "${listen}"
+  lxc network delete "${network}"
+  lxc network delete "${uplink}"
+  lxc image delete "${vm_fingerprint}"
+  lxc image delete testimage
+  lxc storage delete "${pool}"
+  ip link delete "${parent}"
+
+  for member_dir in "${member_dirs[@]:0:2}"; do
+    LXD_DIR="${member_dir}" timeout -k 30 30 lxd shutdown
+  done
+
+  for member_dir in "${member_dirs[@]}"; do
+    rm -f "${member_dir}/unix.socket"
+    kill_lxd "${member_dir}"
+  done
+}
+
 test_clustering_roles() {
   spawn_lxd_and_bootstrap_cluster
 
@@ -5638,7 +5866,13 @@ test_clustering_link_auth() {
 
   BROKEN_TRUST_TOKEN="$(LXD_DIR="${LXD_ONE_DIR}" lxc cluster link create broken_link --quiet | base64 -d | jq --exit-status '.secret |= . + "-broken"' | base64 --wrap=0)"
 
-  [ "$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_TWO_DIR}" lxc cluster link create broken_link --token "${BROKEN_TRUST_TOKEN}" 2>&1)" = "Error: Failed activating cluster link \"broken_link\" after trying 1 address(es): Remote cluster address \"${LXD_ONE_ADDR}\": Failed during search for pending identity: Failed finding a matching pending identity: No pending identities found with given secret" ]
+  local broken_link_error
+  if broken_link_error="$(CLIENT_DEBUG="" SHELL_TRACING="" LXD_DIR="${LXD_TWO_DIR}" lxc cluster link create broken_link --token "${BROKEN_TRUST_TOKEN}" 2>&1)"; then
+    echo "ERROR: Cluster link activation accepted an invalid trust token"
+    exit 1
+  fi
+
+  [ "${broken_link_error}" = "Error: Failed activating cluster link \"broken_link\" after trying 1 address(es): Remote cluster address \"${LXD_ONE_ADDR}\": Failed during search for pending identity: Invalid trust token" ]
 
   [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc cluster link list --format csv | grep -cF 'broken_link')" = 0 ]
   [ "$(LXD_DIR="${LXD_TWO_DIR}" lxc auth identity list --format csv | grep -cF 'broken_link')" = 0 ]

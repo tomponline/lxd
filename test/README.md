@@ -17,6 +17,25 @@ To run only the integration tests, run from the test directory:
 sudo -E ./main.sh
 ```
 
+To run just the DPU integration tests, build the test binaries with `make` and
+run from the test directory:
+
+```sh
+sudo -E ./main.sh group:dpu
+```
+
+The DPU snap workflow runs this group with the built agent snap installed
+and LXD built from source, except for `dpu_remove_member`. That test runs the
+agent inside a network namespace, where `snap run` cannot find its tracking
+cgroup. The regular DPU integration job runs the full group with the bare agent.
+
+To run the snap-specific configure test separately, install the agent snap on
+a disposable test host, then run from the repository root:
+
+```sh
+sudo ./test/snap-dpu/configure.sh
+```
+
 ## Snap integration tests
 
 Snap integration test scripts are in `test/snap/` and can be run directly

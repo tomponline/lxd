@@ -3939,3 +3939,20 @@ The host-side bridge name is derived only from a LXD-generated link ID that is s
 ## `instance_nic_p2p_peer_hotplug`
 
 Peered `p2p` NICs can be added to and removed from running containers and virtual machines. The first endpoint stays isolated until the reciprocal device is added. Removing one endpoint disconnects the link and leaves the other interface in place.
+
+(extension-cluster-constituents)=
+## `cluster_constituents`
+
+Adds a directory of constituents owned by LXD members, initially for DPU agents. Authenticated clients can list and inspect constituents under `/1.0/cluster/constituents`. Recursive listings show whether each constituent is trusted and reachable. For a single constituent, that state is available from its `/state` endpoint. Users with the `can_edit` entitlement on the server can issue a join token, remove a constituent, or update its `user.*` configuration. `PUT` replaces the configuration and `PATCH` changes only the supplied keys; an empty value removes a key.
+
+The member that issues the single-use, expiring token handles the agent's join at `/1.0/cluster/constituents/accept`. The agent presents its TLS certificate and reports a literal IP address and port. The member verifies that the agent answers at that address with the same certificate before recording the constituent. That certificate does not grant access as an LXD client or cluster member.
+
+(extension-network-forward-instance-nat)=
+## `network_forward_instance_nat`
+
+Adds the `target_instance` and `target_device` configuration keys to OVN network forwards.
+Together, they target the whole listen address at an instance NIC using DNAT and SNAT.
+
+Creating an instance-targeted forward, changing its target instance or NIC, removing the instance target, and deleting the forward require `can_edit` on the network.
+
+Deleting a targeted instance, or completing a copy-based move that deletes the source instance, removes the target association and its OVN NAT rule. The network forward and its listen address remain configured without a target.

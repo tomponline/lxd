@@ -866,9 +866,9 @@ func (c *ClusterTx) GetFailureDomainsNames(ctx context.Context) (map[uint64]stri
 	return domains, nil
 }
 
-// RemoveNode removes the node with the given id.
-func (c *ClusterTx) RemoveNode(id int64) error {
-	result, err := c.tx.Exec("DELETE FROM nodes WHERE id=?", id)
+// RemoveNode removes the node with the given ID.
+func (c *ClusterTx) RemoveNode(ctx context.Context, id int64) error {
+	result, err := c.tx.ExecContext(ctx, "DELETE FROM nodes WHERE id=?", id)
 	if err != nil {
 		return err
 	}
@@ -880,6 +880,11 @@ func (c *ClusterTx) RemoveNode(id int64) error {
 
 	if n != 1 {
 		return fmt.Errorf("query deleted %d rows instead of 1", n)
+	}
+
+	err = cluster.DeletePendingConstituentIdentitiesByMemberID(ctx, c.tx, id)
+	if err != nil {
+		return fmt.Errorf("Failed deleting pending constituent identities for member ID %d: %w", id, err)
 	}
 
 	return nil
