@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,7 +16,6 @@ import (
 	"github.com/canonical/lxd/lxd/lifecycle"
 	"github.com/canonical/lxd/lxd/locking"
 	"github.com/canonical/lxd/lxd/operations"
-	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/registry"
 	"github.com/canonical/lxd/lxd/request"
 	"github.com/canonical/lxd/lxd/response"
@@ -46,6 +44,15 @@ type ImageDownloadArgs struct {
 	Budget            int64
 	SourceProjectName string
 	UserRequested     bool
+
+	// Fingerprint is the full fingerprint of the registry image that the caller already resolved from Alias.
+	// When it is set, ImageDownload does not resolve the alias. A cached copy of the alias still comes first.
+	Fingerprint string
+
+	// Image is the metadata of the registry image that the caller already read. When it is set together with
+	// Fingerprint, ImageDownload does not read the metadata again. The caller sets it for a private image, so that
+	// the secret is used only for the image file.
+	Image *api.Image
 }
 
 // imageOperationLock acquires a lock for operating on an image and returns the unlock function.
@@ -86,31 +93,8 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 	if args.ImageRegistry != "" {
 		// Fetch the source image registry details.
 		err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
-			projectConfig, err := cluster.GetProjectConfig(ctx, tx.Tx(), args.ProjectName)
-			if err != nil {
-				return fmt.Errorf("Failed loading config for project %q: %w", args.ProjectName, err)
-			}
-
-			dbImageRegistry, err := cluster.GetImageRegistry(ctx, tx.Tx(), args.ImageRegistry)
-			if err != nil {
-				if response.IsNotFoundError(err) {
-					return api.StatusErrorf(http.StatusNotFound, "Image registry not found")
-				}
-
-				return fmt.Errorf("Failed fetching image registry %q: %w", args.ImageRegistry, err)
-			}
-
-			config, err := cluster.GetImageRegistryConfig(ctx, tx.Tx(), &dbImageRegistry.ID)
-			if err != nil {
-				return fmt.Errorf("Failed loading image registry config: %w", err)
-			}
-
-			if !project.RegistryAllowed(projectConfig, args.ImageRegistry, dbImageRegistry.Builtin) {
-				return api.StatusErrorf(http.StatusForbidden, "Image registry %q is not allowed in this project", args.ImageRegistry)
-			}
-
-			imageRegistry = dbImageRegistry.ToAPI(config)
-			return nil
+			imageRegistry, err = registry.LoadImageRegistry(ctx, tx, args.ProjectName, args.ImageRegistry)
+			return err
 		})
 		if err != nil {
 			return nil, err
@@ -122,8 +106,34 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 			return nil, err
 		}
 
-		// For public images, resolve aliases and fetch initial metadata from the remote server.
-		if args.Secret == "" {
+		// A pinned fingerprint replaces the alias for the reads from the registry.
+		if args.Fingerprint != "" {
+			fp = args.Fingerprint
+		}
+
+		if args.Fingerprint != "" && args.Image != nil {
+			// The caller already read the image metadata.
+			if args.Image.Fingerprint != args.Fingerprint {
+				return nil, fmt.Errorf("Image metadata fingerprint %q does not match %q", args.Image.Fingerprint, args.Fingerprint)
+			}
+
+			info = args.Image
+			fp = info.Fingerprint
+			sourceAliases = info.Aliases
+			if args.Secret != "" {
+				alias = info.Fingerprint
+			}
+		} else if args.Fingerprint != "" && args.Secret == "" {
+			// The caller already resolved the alias. Fetch the metadata of the pinned image.
+			info, _, err = remote.GetImage(fp)
+			if err != nil {
+				return nil, fmt.Errorf("Failed getting remote image info: %w", err)
+			}
+
+			fp = info.Fingerprint
+			sourceAliases = info.Aliases
+		} else if args.Secret == "" {
+			// For public images, resolve aliases and fetch initial metadata from the remote server.
 			// Look for a matching alias on the remote server.
 			entry, _, err := remote.GetImageAliasType(args.Type, fp)
 			if err == nil {
@@ -211,12 +221,13 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 
 	if args.PreferCached && interval > 0 && alias != fp {
 		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			for _, architecture := range s.OS.Architectures {
-				cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, args.ImageRegistry, alias, args.Type, architecture)
-				if err == nil && cachedFingerprint != fp {
-					fp = cachedFingerprint
-					break
-				}
+			cachedFingerprint, _, err := tx.FindCachedImageSourceFingerprint(ctx, args.ImageRegistry, alias, args.Type, s.OS.Architectures)
+			if err != nil {
+				return err
+			}
+
+			if cachedFingerprint != "" {
+				fp = cachedFingerprint
 			}
 
 			return nil
@@ -225,6 +236,28 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 			return nil, err
 		}
 	}
+
+	imgInfo, sourceAliases, err := ensureClusterImage(ctx, s, args, fp, alias, info, sourceAliases)
+	if err != nil {
+		return nil, err
+	}
+
+	if imgInfo != nil {
+		return finishExistingImage(ctx, s, args, l, imgInfo, sourceAliases)
+	}
+
+	if args.ImageRegistry == "" {
+		return nil, fmt.Errorf("Image %q not found in the database", fp)
+	}
+
+	return downloadRegistryImage(ctx, s, op, args, l, remote, fp, alias, info, sourceAliases)
+}
+
+// ensureClusterImage makes an image that the cluster already has usable in the project of args on this member, and
+// returns its record and the source aliases. It returns a nil record when no project has a copy that it can use.
+// The caller holds the image operation lock of fp.
+func ensureClusterImage(ctx context.Context, s *state.State, args *ImageDownloadArgs, fp string, alias string, info *api.Image, sourceAliases []api.ImageAlias) (*api.Image, []api.ImageAlias, error) {
+	var err error
 
 	var imgInfo *api.Image
 
@@ -241,36 +274,39 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 	var reuseFromOtherProject bool
 
 	if err == nil {
-		var nodeAddress string
-
-		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			// Check if the image is available locally or it's on another node.
-			nodeAddress, err = tx.LocateImage(ctx, imgInfo.Fingerprint)
-
-			return err
-		})
+		err = ensureImageOnLocalMember(ctx, s, args.ProjectName, imgInfo.Fingerprint)
 		if err != nil {
-			return nil, fmt.Errorf("Failed locating image %q in the cluster: %w", imgInfo.Fingerprint, err)
-		}
-
-		if nodeAddress != "" {
-			// The image is available from another node, let's try to import it.
-			err = instanceImageTransfer(ctx, s, args.ProjectName, args.ProjectName, imgInfo.Fingerprint, nodeAddress)
-			if err != nil {
-				return nil, fmt.Errorf("Failed transferring image %q from %q: %w", imgInfo.Fingerprint, nodeAddress, err)
-			}
-
-			err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-				// As the image record already exists in the project, just add the node ID to the image.
-				return tx.AddImageToLocalNode(ctx, args.ProjectName, imgInfo.Fingerprint)
-			})
-			if err != nil {
-				return nil, fmt.Errorf("Failed adding transferred image %q to local cluster member: %w", imgInfo.Fingerprint, err)
-			}
+			return nil, nil, err
 		}
 	} else if !response.IsNotFoundError(err) {
-		return nil, err
-	} else if info != nil && args.SetCached && !args.UserRequested && alias != fp {
+		return nil, nil, err
+	} else {
+		imgInfo, err = findImageInOtherProject(ctx, s, args, fp, alias, info)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		reuseFromOtherProject = imgInfo != nil
+	}
+
+	if reuseFromOtherProject {
+		imgInfo, sourceAliases, err = copyImageFromProject(ctx, s, args, fp, alias, info, imgInfo, sourceAliases)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return imgInfo, sourceAliases, nil
+}
+
+// findImageInOtherProject returns the copy of image fp in a different project that ImageDownload can reuse: a
+// cached copy from the same image registry and alias, or the copy in the source project of args. It returns nil
+// when it finds none.
+func findImageInOtherProject(ctx context.Context, s *state.State, args *ImageDownloadArgs, fp string, alias string, info *api.Image) (*api.Image, error) {
+	var imgInfo *api.Image
+	var err error
+
+	if info != nil && args.SetCached && !args.UserRequested && alias != fp {
 		// Registry-sourced: an identical image previously cached from the same source can be reused instead
 		// of downloading it again. Only a cached image pulled from an identical source is reused, so that its
 		// source and auto-update metadata stay correct and an unrelated image from another project is not
@@ -282,8 +318,6 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 		if err != nil && !response.IsNotFoundError(err) {
 			return nil, err
 		}
-
-		reuseFromOtherProject = err == nil
 	} else if args.SourceProjectName != "" {
 		// Local cross-project copy: reuse the copy from the source project the caller explicitly requested.
 		// Only the caller-specified source project is consulted, never an arbitrary project, so that an image
@@ -296,190 +330,200 @@ func ImageDownload(ctx context.Context, s *state.State, op *operations.Operation
 		if err != nil && !response.IsNotFoundError(err) {
 			return nil, err
 		}
-
-		reuseFromOtherProject = err == nil
 	}
 
-	if reuseFromOtherProject {
-		// The image was found in another project (a cached registry copy or the caller-specified source
-		// project). Resolve its current location and source aliases before preparing the transfer.
-		var nodeAddress string
-		otherProject := imgInfo.Project
-		sourceInfo := imgInfo.UpdateSource
+	return imgInfo, nil
+}
 
-		// For a local cross-project copy, the reused image is the source, so adopt its aliases.
-		// For a registry-sourced image, keep the aliases already fetched from the remote so that
-		// "--copy-aliases" reflects the registry, not whichever project happened to cache the image.
-		if info == nil {
-			sourceAliases = imgInfo.Aliases
+// copyImageFromProject writes the record of imgInfo, an image of a different project, in the project of args, and
+// copies its files to this member. It returns the new record and the source aliases.
+func copyImageFromProject(ctx context.Context, s *state.State, args *ImageDownloadArgs, fp string, alias string, info *api.Image, imgInfo *api.Image, sourceAliases []api.ImageAlias) (*api.Image, []api.ImageAlias, error) {
+	var err error
+
+	// The image was found in another project (a cached registry copy or the caller-specified source
+	// project). Resolve its current location and source aliases before preparing the transfer.
+	var nodeAddress string
+	otherProject := imgInfo.Project
+	sourceInfo := imgInfo.UpdateSource
+
+	// For a local cross-project copy, the reused image is the source, so adopt its aliases.
+	// For a registry-sourced image, keep the aliases already fetched from the remote so that
+	// "--copy-aliases" reflects the registry, not whichever project happened to cache the image.
+	if info == nil {
+		sourceAliases = imgInfo.Aliases
+	}
+
+	// When the image was resolved from an image registry, overwrite all fields with those from the
+	// resolved source so that no properties are copied from the other project.
+	if info != nil {
+		imgInfo.Project = args.ProjectName
+		imgInfo.Fingerprint = info.Fingerprint
+		imgInfo.Filename = info.Filename
+		imgInfo.Size = info.Size
+		imgInfo.Public = args.Public
+		imgInfo.AutoUpdate = args.AutoUpdate
+		imgInfo.Architecture = info.Architecture
+		imgInfo.CreatedAt = info.CreatedAt
+		imgInfo.ExpiresAt = info.ExpiresAt
+		imgInfo.Properties = info.Properties
+		imgInfo.Type = info.Type
+	}
+
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// Check if the image is already available locally or on another node. We need to do this before
+		// inserting the record for the new project to avoid finding ourselves in the search results.
+		nodeAddress, err = tx.LocateImage(ctx, imgInfo.Fingerprint)
+		if err != nil {
+			return fmt.Errorf("Locate image %q in the cluster: %w", imgInfo.Fingerprint, err)
 		}
 
-		// When the image was resolved from an image registry, overwrite all fields with those from the
-		// resolved source so that no properties are copied from the other project.
-		if info != nil {
-			imgInfo.Project = args.ProjectName
-			imgInfo.Fingerprint = info.Fingerprint
-			imgInfo.Filename = info.Filename
-			imgInfo.Size = info.Size
-			imgInfo.Public = args.Public
-			imgInfo.AutoUpdate = args.AutoUpdate
-			imgInfo.Architecture = info.Architecture
-			imgInfo.CreatedAt = info.CreatedAt
-			imgInfo.ExpiresAt = info.ExpiresAt
-			imgInfo.Properties = info.Properties
-			imgInfo.Type = info.Type
+		// Create the image record in the database for the new target project.
+		err = tx.CreateImage(ctx, args.ProjectName, imgInfo.Fingerprint, imgInfo.Filename, imgInfo.Size, args.Public, imgInfo.AutoUpdate, imgInfo.Architecture, imgInfo.CreatedAt, imgInfo.ExpiresAt, imgInfo.Properties, imgInfo.Type, nil)
+		if err != nil {
+			return fmt.Errorf("Failed creating image record for project: %w", err)
 		}
 
-		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			// Check if the image is already available locally or on another node. We need to do this before
-			// inserting the record for the new project to avoid finding ourselves in the search results.
-			nodeAddress, err = tx.LocateImage(ctx, imgInfo.Fingerprint)
+		// Mark the image as "cached" if downloading for an instance.
+		if args.SetCached {
+			err = tx.SetImageCachedAndLastUseDate(ctx, args.ProjectName, imgInfo.Fingerprint, time.Now().UTC())
 			if err != nil {
-				return fmt.Errorf("Locate image %q in the cluster: %w", imgInfo.Fingerprint, err)
+				return fmt.Errorf("Failed setting cached flag and last use date: %w", err)
+			}
+		}
+
+		var id int
+
+		id, imgInfo, err = tx.GetImage(ctx, fp, cluster.ImageFilter{Project: &args.ProjectName})
+		if err != nil {
+			return err
+		}
+
+		// Restore the source aliases so the caller can handle them (e.g., if --copy-aliases is used).
+		imgInfo.Aliases = sourceAliases
+
+		imageRegistry := args.ImageRegistry
+		imageAlias := alias
+
+		// Use the existing image's update source if no registry is provided in the args.
+		if imageRegistry == "" && sourceInfo != nil {
+			imageRegistry = sourceInfo.ImageRegistry
+			imageAlias = sourceInfo.Alias
+		}
+
+		if imageRegistry != "" {
+			return tx.CreateImageSource(ctx, id, imageRegistry, imageAlias)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// If the image files exist on another cluster node, initiate a transfer.
+	if nodeAddress != "" {
+		err = instanceImageTransfer(ctx, s, args.ProjectName, otherProject, imgInfo.Fingerprint, nodeAddress)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Failed transferring image: %w", err)
+		}
+	} else {
+		// If the image files are available locally but in another project with a different storage
+		// volume, perform a local file copy between storage paths.
+		if s.LocalConfig.StorageImagesVolume(otherProject) != s.LocalConfig.StorageImagesVolume(args.ProjectName) {
+			sourcePath := filepath.Join(s.ImagesStoragePath(otherProject), imgInfo.Fingerprint)
+			destPath := s.ImagesStoragePath(args.ProjectName)
+
+			_, err = rsync.CopyFile(sourcePath, destPath, "", false)
+			if err != nil {
+				return nil, nil, fmt.Errorf("Failed copying image files from other project: %w", err)
 			}
 
-			// Create the image record in the database for the new target project.
-			err = tx.CreateImage(ctx, args.ProjectName, imgInfo.Fingerprint, imgInfo.Filename, imgInfo.Size, args.Public, imgInfo.AutoUpdate, imgInfo.Architecture, imgInfo.CreatedAt, imgInfo.ExpiresAt, imgInfo.Properties, imgInfo.Type, nil)
-			if err != nil {
-				return fmt.Errorf("Failed creating image record for project: %w", err)
-			}
-
-			// Mark the image as "cached" if downloading for an instance.
-			if args.SetCached {
-				err = tx.SetImageCachedAndLastUseDate(ctx, args.ProjectName, imgInfo.Fingerprint, time.Now().UTC())
+			if shared.PathExists(sourcePath + ".rootfs") {
+				_, err = rsync.CopyFile(sourcePath+".rootfs", destPath, "", false)
 				if err != nil {
-					return fmt.Errorf("Failed setting cached flag and last use date: %w", err)
+					return nil, nil, fmt.Errorf("Failed copying image files from other project: %w", err)
 				}
 			}
+		}
+	}
 
-			var id int
+	return imgInfo, sourceAliases, nil
+}
 
-			id, imgInfo, err = tx.GetImage(ctx, fp, cluster.ImageFilter{Project: &args.ProjectName})
+// finishExistingImage returns imgInfo, an image that the project of args has on this member, with the source
+// aliases. It clears the cached flag for a user request, and imports the image into the storage pool of args.
+func finishExistingImage(ctx context.Context, s *state.State, args *ImageDownloadArgs, l logger.Logger, imgInfo *api.Image, sourceAliases []api.ImageAlias) (*api.Image, error) {
+	var err error
+
+	info := imgInfo
+	l = l.AddContext(logger.Ctx{"fingerprint": info.Fingerprint, "autoUpdate": info.AutoUpdate, "imgProject": info.Project})
+	l.Debug("Image already exists in the DB")
+
+	// Pass the source aliases back to the caller so they can be processed (e.g., if --copy-aliases is used).
+	// When the image already exists locally without a resolved source, keep the aliases loaded from
+	// the database rather than overwriting them with a nil source alias list.
+	if sourceAliases != nil {
+		info.Aliases = sourceAliases
+	}
+
+	var poolID int64
+	var poolIDs []int64
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// If the image already exists, is cached and that it is
+		// requested to be downloaded from an explicit `image copy` operation, then disable its `cache` parameter
+		// so that it won't be candidate for auto removal.
+		if imgInfo.Cached && args.UserRequested {
+			err = tx.UnsetImageCached(ctx, args.ProjectName, imgInfo.Fingerprint)
+			if err != nil {
+				return err
+			}
+		}
+
+		if args.StoragePool != "" {
+			// Get the ID of the target storage pool.
+			poolID, err = tx.GetStoragePoolID(ctx, args.StoragePool)
 			if err != nil {
 				return err
 			}
 
-			// Restore the source aliases so the caller can handle them (e.g., if --copy-aliases is used).
-			imgInfo.Aliases = sourceAliases
+			// Check if the image is already in the pool.
+			poolIDs, err = tx.GetPoolsWithImage(ctx, info.Fingerprint)
 
-			imageRegistry := args.ImageRegistry
-			imageAlias := alias
-
-			// Use the existing image's update source if no registry is provided in the args.
-			if imageRegistry == "" && sourceInfo != nil {
-				imageRegistry = sourceInfo.ImageRegistry
-				imageAlias = sourceInfo.Alias
-			}
-
-			if imageRegistry != "" {
-				return tx.CreateImageSource(ctx, id, imageRegistry, imageAlias)
-			}
-
-			return nil
-		})
-		if err != nil {
-			return nil, err
+			return err
 		}
 
-		// If the image files exist on another cluster node, initiate a transfer.
-		if nodeAddress != "" {
-			err = instanceImageTransfer(ctx, s, args.ProjectName, otherProject, imgInfo.Fingerprint, nodeAddress)
-			if err != nil {
-				return nil, fmt.Errorf("Failed transferring image: %w", err)
-			}
-		} else {
-			// If the image files are available locally but in another project with a different storage
-			// volume, perform a local file copy between storage paths.
-			if s.LocalConfig.StorageImagesVolume(otherProject) != s.LocalConfig.StorageImagesVolume(args.ProjectName) {
-				sourcePath := filepath.Join(s.ImagesStoragePath(otherProject), imgInfo.Fingerprint)
-				destPath := s.ImagesStoragePath(args.ProjectName)
-
-				_, err = rsync.CopyFile(sourcePath, destPath, "", false)
-				if err != nil {
-					return nil, fmt.Errorf("Failed copying image files from other project: %w", err)
-				}
-
-				if shared.PathExists(sourcePath + ".rootfs") {
-					_, err = rsync.CopyFile(sourcePath+".rootfs", destPath, "", false)
-					if err != nil {
-						return nil, fmt.Errorf("Failed copying image files from other project: %w", err)
-					}
-				}
-			}
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if imgInfo != nil {
-		info = imgInfo
-		l = l.AddContext(logger.Ctx{"fingerprint": info.Fingerprint, "autoUpdate": info.AutoUpdate, "imgProject": info.Project})
-		l.Debug("Image already exists in the DB")
-
-		// Pass the source aliases back to the caller so they can be processed (e.g., if --copy-aliases is used).
-		// When the image already exists locally without a resolved source, keep the aliases loaded from
-		// the database rather than overwriting them with a nil source alias list.
-		if sourceAliases != nil {
-			info.Aliases = sourceAliases
-		}
-
-		var poolID int64
-		var poolIDs []int64
-		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			// If the image already exists, is cached and that it is
-			// requested to be downloaded from an explicit `image copy` operation, then disable its `cache` parameter
-			// so that it won't be candidate for auto removal.
-			if imgInfo.Cached && args.UserRequested {
-				err = tx.UnsetImageCached(ctx, args.ProjectName, imgInfo.Fingerprint)
-				if err != nil {
-					return err
-				}
-			}
-
-			if args.StoragePool != "" {
-				// Get the ID of the target storage pool.
-				poolID, err = tx.GetStoragePoolID(ctx, args.StoragePool)
-				if err != nil {
-					return err
-				}
-
-				// Check if the image is already in the pool.
-				poolIDs, err = tx.GetPoolsWithImage(ctx, info.Fingerprint)
-
-				return err
-			}
-
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-
-		// If not requested in a particular pool, we're done.
-		if args.StoragePool == "" {
-			return info, nil
-		}
-
-		if slices.Contains(poolIDs, poolID) {
-			l.Debug("Image already exists on storage pool")
-			return info, nil
-		}
-
-		// Import the image in the pool.
-		l.Debug("Image does not exist on storage pool")
-
-		err = imageCreateInPool(ctx, s, info, args.StoragePool, args.ProjectName)
-		if err != nil {
-			l.Debug("Failed creating image on storage pool", logger.Ctx{"err": err})
-			return nil, fmt.Errorf("Failed creating image %q on storage pool %q: %w", info.Fingerprint, args.StoragePool, err)
-		}
-
-		l.Debug("Created image on storage pool")
+	// If not requested in a particular pool, we're done.
+	if args.StoragePool == "" {
 		return info, nil
 	}
 
-	if args.ImageRegistry == "" {
-		return nil, fmt.Errorf("Image %q not found in the database", fp)
+	if slices.Contains(poolIDs, poolID) {
+		l.Debug("Image already exists on storage pool")
+		return info, nil
 	}
 
+	// Import the image in the pool.
+	l.Debug("Image does not exist on storage pool")
+
+	err = imageCreateInPool(ctx, s, info, args.StoragePool, args.ProjectName)
+	if err != nil {
+		l.Debug("Failed creating image on storage pool", logger.Ctx{"err": err})
+		return nil, fmt.Errorf("Failed creating image %q on storage pool %q: %w", info.Fingerprint, args.StoragePool, err)
+	}
+
+	l.Debug("Created image on storage pool")
+	return info, nil
+}
+
+// downloadRegistryImage downloads image fp from the image registry remote into the project of args, writes its
+// record, and imports it into the storage pool of args. The caller holds the image operation lock of fp.
+func downloadRegistryImage(ctx context.Context, s *state.State, op *operations.Operation, args *ImageDownloadArgs, l logger.Logger, remote lxd.ImageServer, fp string, alias string, info *api.Image, sourceAliases []api.ImageAlias) (*api.Image, error) {
 	// Begin downloading
 	if op != nil {
 		l = l.AddContext(logger.Ctx{"trigger": op.URL(), "operation": op.ID()})

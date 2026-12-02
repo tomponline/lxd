@@ -518,6 +518,7 @@ var APIExtensions = []string{
 	"server_state",
 	"storage_volume_block_tracking",
 	"cluster_members_state_recursion",
+	"instance_create_handoff",
 	"instance_boot_network_family",
 	"instance_nic_p2p_peer",
 	"instance_nic_p2p_peer_hotplug",

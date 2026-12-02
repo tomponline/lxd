@@ -3,7 +3,6 @@ package instance
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"errors"
 	"fmt"
 	"math/big"
@@ -17,7 +16,6 @@ import (
 	"github.com/flosch/pongo2"
 	"github.com/google/uuid"
 
-	"github.com/canonical/lxd/client"
 	"github.com/canonical/lxd/lxd/backup"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
@@ -32,7 +30,6 @@ import (
 	"github.com/canonical/lxd/lxd/util"
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
-	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/osarch"
 	"github.com/canonical/lxd/shared/revert"
 	"github.com/canonical/lxd/shared/validate"
@@ -48,7 +45,7 @@ var Load func(s *state.State, args db.InstanceArgs, p api.Project) (Instance, er
 // Returns a revert fail function that can be used to undo this function if a subsequent step fails.
 var Create func(ctx context.Context, s *state.State, args db.InstanceArgs, p api.Project) (Instance, revert.Hook, error)
 
-// ValidConfig validates an instance's config.
+// ValidConfig validates an instance's config. A nil sysOS skips the checks that depend on the host.
 func ValidConfig(sysOS *sys.OS, config map[string]string, expanded bool, instanceType instancetype.Type) error {
 	if config == nil {
 		return nil
@@ -88,12 +85,12 @@ func ValidConfig(sysOS *sys.OS, config map[string]string, expanded bool, instanc
 		return err
 	}
 
-	if expanded && (shared.IsFalseOrEmpty(config["security.privileged"])) && sysOS.IdmapSet == nil {
+	if expanded && sysOS != nil && (shared.IsFalseOrEmpty(config["security.privileged"])) && sysOS.IdmapSet == nil {
 		return errors.New("LXD does not have a uid/gid allocation. In this mode, only privileged containers are supported")
 	}
 
 	unprivOnly := os.Getenv("LXD_UNPRIVILEGED_ONLY")
-	if shared.IsTrue(unprivOnly) {
+	if sysOS != nil && shared.IsTrue(unprivOnly) {
 		if config["raw.idmap"] != "" {
 			err := AllowedUnprivilegedOnlyMap(config["raw.idmap"])
 			if err != nil {
@@ -162,10 +159,10 @@ func validConfigKey(os *sys.OS, key string, value string, instanceType instancet
 	}
 
 	if key == "raw.lxc" {
-		return lxcValidConfig(value)
+		return lxcValidConfig(value, os != nil)
 	}
 
-	if key == "security.syscalls.deny_compat" {
+	if key == "security.syscalls.deny_compat" && os != nil {
 		for _, arch := range os.Architectures {
 			if arch == osarch.ARCH_64BIT_INTEL_X86 ||
 				arch == osarch.ARCH_64BIT_ARMV8_LITTLE_ENDIAN ||
@@ -204,7 +201,8 @@ func lxcParseRawLXC(line string) (key string, val string, err error) {
 	return key, val, nil
 }
 
-func lxcValidConfig(rawLxc string) error {
+// lxcValidConfig validates a raw.lxc value. A false hostChecks skips the checks that depend on the host.
+func lxcValidConfig(rawLxc string, hostChecks bool) error {
 	for line := range strings.SplitSeq(rawLxc, "\n") {
 		key, _, err := lxcParseRawLXC(line)
 		if err != nil {
@@ -216,7 +214,7 @@ func lxcValidConfig(rawLxc string) error {
 		}
 
 		unprivOnly := os.Getenv("LXD_UNPRIVILEGED_ONLY")
-		if shared.IsTrue(unprivOnly) {
+		if hostChecks && shared.IsTrue(unprivOnly) {
 			if key == "lxc.idmap" || key == "lxc.id_map" || key == "lxc.include" {
 				return fmt.Errorf("%s cannot be set in raw.lxc as LXD was configured to only allow unprivileged containers", key)
 			}
@@ -554,10 +552,11 @@ func ResolveImage(ctx context.Context, tx *db.ClusterTx, projectName string, sou
 // SuitableArchitectures returns a slice of architecture ids based on an instance create request.
 //
 // An empty list indicates that the request may be handled by any architecture.
-// A nil list indicates that we can't tell at this stage, typically for private images.
+// A nil list indicates that we can't tell at this stage.
 //
-// If a remote ImageServer is provided, it will be used to query architecture information from an image registry.
-func SuitableArchitectures(ctx context.Context, s *state.State, tx *db.ClusterTx, projectName string, sourceInst *cluster.Instance, sourceImageRef string, req api.InstancesPost, remote lxd.ImageServer) ([]int, error) {
+// For an image from an image registry, it returns the architectures in remote, which ResolveRemoteImage read
+// before the transaction. It does no network I/O.
+func SuitableArchitectures(ctx context.Context, tx *db.ClusterTx, projectName string, sourceInst *cluster.Instance, sourceImageRef string, req api.InstancesPost, remote RemoteImage) ([]int, error) {
 	// Handle cases where the architecture is already provided.
 	if slices.Contains([]api.SourceType{api.SourceTypeConversion, api.SourceTypeMigration, api.SourceTypeNone}, req.Source.Type) && req.Architecture != "" {
 		id, err := osarch.ArchitectureId(req.Architecture)
@@ -586,55 +585,13 @@ func SuitableArchitectures(ctx context.Context, s *state.State, tx *db.ClusterTx
 	// For image, things get a bit more complicated.
 	if req.Source.Type == api.SourceTypeImage {
 		// Handle remote image registries.
-		// If an image registry is specified, we rely on the pre-connected remote server
-		// provided by the caller to query the image's architecture.
 		if req.Source.ImageRegistry != "" {
-			if remote == nil {
-				// We can't query the registry if a connection wasn't provided.
+			if len(remote.IDs) == 0 {
 				// Returning nil/nil allows placement to proceed without specific architecture constraints.
 				return nil, nil
 			}
 
-			var img *api.Image
-			var err error
-			if req.Source.Secret != "" {
-				// For private images, we must fetch the full image information using the provided secret
-				// to determine the architecture.
-				img, _, err = remote.GetPrivateImage(sourceImageRef, req.Source.Secret)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				// For public images, first attempt to resolve architectures via aliases.
-				// This is faster as it avoids fetching the full image metadata if we only need the arch.
-				entries, err := remote.GetImageAliasArchitectures(string(req.Type), sourceImageRef)
-				if err == nil {
-					architectures := []int{}
-					for arch := range entries {
-						id, err := osarch.ArchitectureId(arch)
-						if err != nil {
-							return nil, err
-						}
-
-						architectures = append(architectures, id)
-					}
-
-					return architectures, nil
-				}
-
-				// Fallback to fetching full image info if alias resolution fails or isn't applicable.
-				img, _, err = remote.GetImage(sourceImageRef)
-				if err != nil {
-					return nil, err
-				}
-			}
-
-			id, err := osarch.ArchitectureId(img.Architecture)
-			if err != nil {
-				return nil, err
-			}
-
-			return []int{id}, nil
+			return slices.Clone(remote.IDs), nil
 		}
 
 		// Handle local images.
@@ -685,119 +642,19 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 	revert := revert.New()
 	defer revert.Fail()
 
-	// Check instance type requested is supported by this machine.
-	err := s.InstanceTypes[args.Type]
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("Instance type %q is not supported on this server: %w", args.Type, err)
-	}
-
-	// Set default values.
-	if args.Project == "" {
-		args.Project = api.ProjectDefaultName
-	}
-
-	if args.Profiles == nil {
-		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			args.Profiles, err = tx.GetProfiles(ctx, args.Project, []string{"default"})
-
-			return err
-		})
-		if err != nil {
-			return nil, nil, nil, errors.New("Failed getting default profile for new instance")
-		}
-	}
-
-	if args.Config == nil {
-		args.Config = map[string]string{}
-	}
-
-	if args.BaseImage != "" {
-		args.Config["volatile.base_image"] = args.BaseImage
-	}
-
-	if args.Config["volatile.uuid"] == "" {
-		args.Config["volatile.uuid"] = uuid.New().String()
-	}
-
-	args.Config["volatile.uuid.generation"] = args.Config["volatile.uuid"]
-
-	if args.Devices == nil {
-		args.Devices = deviceConfig.Devices{}
-	}
-
 	if args.Architecture == 0 {
 		args.Architecture = s.OS.Architectures[0]
 	}
 
-	err = instancetype.ValidName(args.Name, args.Snapshot)
+	// Check that this member can run the instance before anything is written.
+	err := CheckLocalSupport(s, args)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	if !args.Snapshot {
-		// Unset expiry date since instances don't expire.
-		args.ExpiryDate = time.Time{}
-
-		// Generate a cloud-init instance-id if not provided.
-		//
-		// This is generated here rather than in startCommon as only new
-		// instances or those which get modified should receive an instance-id.
-		// Existing instances will keep using their instance name as instance-id to
-		// avoid triggering cloud-init on upgrade.
-		if args.Config["volatile.cloud-init.instance-id"] == "" {
-			args.Config["volatile.cloud-init.instance-id"] = uuid.New().String()
-		}
-	}
-
-	// Validate instance config.
-	err = ValidConfig(s.OS, args.Config, false, args.Type)
+	args, err = PrepareCreate(s.OS, args)
 	if err != nil {
 		return nil, nil, nil, err
-	}
-
-	// Leave validating devices to Create function call below.
-
-	// Validate architecture.
-	_, err = osarch.ArchitectureName(args.Architecture)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	if !slices.Contains(s.OS.Architectures, args.Architecture) {
-		return nil, nil, nil, errors.New("Requested architecture is not supported by this host")
-	}
-
-	var profiles []string
-
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		// Validate profiles.
-		profiles, err = tx.GetProfileNames(ctx, args.Project)
-
-		return err
-	})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	checkedProfiles := map[string]bool{}
-	for _, profile := range args.Profiles {
-		if !slices.Contains(profiles, profile.Name) {
-			return nil, nil, nil, fmt.Errorf("Requested profile %q does not exist", profile.Name)
-		}
-
-		if checkedProfiles[profile.Name] {
-			return nil, nil, nil, errors.New("Duplicate profile found in request")
-		}
-
-		checkedProfiles[profile.Name] = true
-	}
-
-	if args.CreationDate.IsZero() {
-		args.CreationDate = time.Now().UTC()
-	}
-
-	if args.LastUsedDate.IsZero() {
-		args.LastUsedDate = time.Unix(0, 0).UTC()
 	}
 
 	// Prevent concurrent create requests for same instance.
@@ -808,7 +665,6 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 
 	revert.Add(func() { op.Done(err) })
 
-	var dbInst cluster.Instance
 	var p *api.Project
 
 	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -822,165 +678,32 @@ func CreateInternal(ctx context.Context, s *state.State, args db.InstanceArgs, c
 			return err
 		}
 
-		// Do not store initial.* device config keys in database.
-		initialDevicesConfig := args.Devices.CutInitialConfig()
-		defer func() { initialDevicesConfig.Copy(args.Devices) }() // Restore after DB transaction.
-
-		devices, err := cluster.APIToDevices(args.Devices.CloneNative())
+		// Keep args for a retry of the transaction until the write succeeds.
+		stored, err := CreateRecord(ctx, tx, args, s.ServerName)
 		if err != nil {
 			return err
 		}
 
-		if args.Snapshot {
-			parts := strings.SplitN(args.Name, shared.SnapshotDelimiter, 2)
-			instanceName := parts[0]
-			snapshotName := parts[1]
-			instance, err := cluster.GetInstance(ctx, tx.Tx(), args.Project, instanceName)
-			if err != nil {
-				return fmt.Errorf("Get instance %q in project %q", instanceName, args.Project)
-			}
-
-			snapshot := cluster.InstanceSnapshot{
-				Project:      args.Project,
-				Instance:     instanceName,
-				Name:         snapshotName,
-				CreationDate: args.CreationDate,
-				Stateful:     args.Stateful,
-				Description:  args.Description,
-				ExpiryDate:   sql.NullTime{Time: args.ExpiryDate, Valid: true},
-			}
-
-			id, err := cluster.CreateInstanceSnapshot(ctx, tx.Tx(), snapshot)
-			if err != nil {
-				return fmt.Errorf("Add snapshot info to the database: %w", err)
-			}
-
-			err = cluster.CreateInstanceSnapshotConfig(ctx, tx.Tx(), id, args.Config)
-			if err != nil {
-				return err
-			}
-
-			err = cluster.CreateInstanceSnapshotDevices(ctx, tx.Tx(), id, devices)
-			if err != nil {
-				return err
-			}
-
-			// Read back the snapshot, to get ID and creation time.
-			s, err := cluster.GetInstanceSnapshot(ctx, tx.Tx(), args.Project, instanceName, snapshotName)
-			if err != nil {
-				return fmt.Errorf("Fetch created snapshot from the database: %w", err)
-			}
-
-			dbInst = s.ToInstance(instance.Name, instance.Node, instance.Type, instance.Architecture)
-
-			newArgs, err := tx.InstancesToInstanceArgs(ctx, false, dbInst)
-			if err != nil {
-				return err
-			}
-
-			// Populate profile info that was already loaded.
-			newInstArgs := newArgs[dbInst.ID]
-			newInstArgs.Profiles = args.Profiles
-			args = newInstArgs
-
-			return nil
-		}
-
-		// Create the instance entry.
-		dbInst = cluster.Instance{
-			Project:      args.Project,
-			Name:         args.Name,
-			Node:         s.ServerName,
-			Type:         args.Type,
-			Snapshot:     args.Snapshot,
-			Architecture: args.Architecture,
-			Ephemeral:    args.Ephemeral,
-			CreationDate: args.CreationDate,
-			Stateful:     args.Stateful,
-			LastUseDate:  sql.NullTime{Time: args.LastUsedDate, Valid: true},
-			Description:  args.Description,
-			ExpiryDate:   sql.NullTime{Time: args.ExpiryDate, Valid: true},
-		}
-
-		instanceID, err := cluster.CreateInstance(ctx, tx.Tx(), dbInst)
-		if err != nil {
-			return fmt.Errorf("Add instance info to the database: %w", err)
-		}
-
-		err = cluster.CreateInstanceDevices(ctx, tx.Tx(), instanceID, devices)
-		if err != nil {
-			return err
-		}
-
-		err = cluster.CreateInstanceConfig(ctx, tx.Tx(), instanceID, args.Config)
-		if err != nil {
-			return err
-		}
-
-		profileNames := make([]string, 0, len(args.Profiles))
-		for _, profile := range args.Profiles {
-			profileNames = append(profileNames, profile.Name)
-		}
-
-		err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), int(instanceID), dbInst.Project, profileNames)
-		if err != nil {
-			return err
-		}
-
-		// Read back the instance, to get ID and creation time.
-		dbRow, err := cluster.GetInstance(ctx, tx.Tx(), args.Project, args.Name)
-		if err != nil {
-			return fmt.Errorf("Fetch created instance from the database: %w", err)
-		}
-
-		dbInst = *dbRow
-
-		if dbInst.ID < 1 {
-			return fmt.Errorf("Unexpected instance database ID %d: %w", dbInst.ID, err)
-		}
-
-		newArgs, err := tx.InstancesToInstanceArgs(ctx, false, dbInst)
-		if err != nil {
-			return err
-		}
-
-		// Populate profile info that was already loaded.
-		newInstArgs := newArgs[dbInst.ID]
-		newInstArgs.Profiles = args.Profiles
-		args = newInstArgs
+		args = stored
 
 		return nil
 	})
 	if err != nil {
-		if api.StatusErrorCheck(err, http.StatusConflict) {
-			thing := "Instance"
-			if shared.IsSnapshot(args.Name) {
-				thing = "Snapshot"
-			}
-
-			return nil, nil, nil, api.StatusErrorf(http.StatusConflict, "%s %q already exists", thing, args.Name)
-		}
-
 		return nil, nil, nil, err
 	}
 
 	revert.Add(func() {
 		_ = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.DeleteInstance(ctx, dbInst.Project, dbInst.Name)
+			return tx.DeleteInstance(ctx, args.Project, args.Name)
 		})
 	})
-	inst, cleanup, err := Create(ctx, s, args, *p)
+
+	inst, cleanup, err := CreateLocal(ctx, s, args, *p, clearLogDir)
 	if err != nil {
-		logger.Error("Failed initialising instance", logger.Ctx{"project": args.Project, "instance": args.Name, "type": args.Type, "err": err})
-		return nil, nil, nil, fmt.Errorf("Failed initialising instance: %w", err)
+		return nil, nil, nil, err
 	}
 
 	revert.Add(cleanup)
-
-	// Wipe any existing log for this instance name.
-	if clearLogDir {
-		_ = os.RemoveAll(inst.LogPath())
-	}
 
 	cleanup = revert.Clone().Fail
 	revert.Success()

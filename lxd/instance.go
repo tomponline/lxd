@@ -36,41 +36,6 @@ import (
 
 // Helper functions
 
-// instanceCreateAsEmpty creates an empty instance.
-func instanceCreateAsEmpty(ctx context.Context, s *state.State, args db.InstanceArgs, op *operations.Operation) (instance.Instance, error) {
-	revert := revert.New()
-	defer revert.Fail()
-
-	// Create the instance record.
-	inst, instOp, cleanup, err := instance.CreateInternal(ctx, s, args, true)
-	if err != nil {
-		return nil, fmt.Errorf("Failed creating instance record: %w", err)
-	}
-
-	revert.Add(cleanup)
-	defer instOp.Done(err)
-
-	pool, err := storagePools.LoadByInstance(s, inst)
-	if err != nil {
-		return nil, fmt.Errorf("Failed loading instance storage pool: %w", err)
-	}
-
-	err = pool.CreateInstance(inst, nil)
-	if err != nil {
-		return nil, fmt.Errorf("Failed creating instance: %w", err)
-	}
-
-	revert.Add(func() { _ = inst.Delete(context.Background(), true, "", nil) })
-
-	err = inst.UpdateBackupFile()
-	if err != nil {
-		return nil, err
-	}
-
-	revert.Success()
-	return inst, nil
-}
-
 // instanceImageTransfer transfers an image from another cluster node.
 func instanceImageTransfer(ctx context.Context, s *state.State, localProjectName string, remoteProjectName string, hash string, nodeAddress string) error {
 	logger.Debugf("Transferring image %q from node %q", hash, nodeAddress)
@@ -102,109 +67,43 @@ func ensureImageIsLocallyAvailable(ctx context.Context, s *state.State, img *api
 
 	defer unlock()
 
-	var memberAddress string
-
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		memberAddress, err = tx.LocateImage(ctx, img.Fingerprint)
-
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("Failed locating image %q: %w", img.Fingerprint, err)
-	}
-
-	if memberAddress != "" {
-		// The image is available from another node, let's try to import it.
-		err = instanceImageTransfer(ctx, s, projectName, projectName, img.Fingerprint, memberAddress)
-		if err != nil {
-			return fmt.Errorf("Failed transferring image %q from %q: %w", img.Fingerprint, memberAddress, err)
-		}
-
-		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-			// As the image record already exists in the project, just add the node ID to the image.
-			return tx.AddImageToLocalNode(ctx, projectName, img.Fingerprint)
-		})
-		if err != nil {
-			return fmt.Errorf("Failed adding transferred image %q record to local cluster member: %w", img.Fingerprint, err)
-		}
-	}
-
-	return nil
+	return ensureImageOnLocalMember(ctx, s, projectName, img.Fingerprint)
 }
 
-// instanceCreateFromImage creates an instance from a rootfs image.
-func instanceCreateFromImage(ctx context.Context, s *state.State, img *api.Image, args db.InstanceArgs, op *operations.Operation) error {
-	revert := revert.New()
-	defer revert.Fail()
+// ensureImageOnLocalMember copies the files of an image that already has a record in the project from the member
+// that holds them, and adds this member to the image record. It does nothing when this member holds the files.
+// The caller holds the image operation lock.
+func ensureImageOnLocalMember(ctx context.Context, s *state.State, projectName string, fingerprint string) error {
+	var memberAddress string
 
-	// Validate the type of the image matches the type of the instance.
-	imgType, err := instancetype.New(img.Type)
-	if err != nil {
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+		memberAddress, err = tx.LocateImage(ctx, fingerprint)
+
 		return err
-	}
-
-	if imgType != args.Type {
-		return fmt.Errorf("Requested image's type %q does not match instance type %q", imgType, args.Type)
-	}
-
-	// Set the "image.*" keys.
-	if img.Properties != nil {
-		for k, v := range img.Properties {
-			args.Config["image."+k] = v
-		}
-	}
-
-	// Set the BaseImage field (regardless of previous value).
-	args.BaseImage = img.Fingerprint
-
-	// Create the instance.
-	inst, instOp, cleanup, err := instance.CreateInternal(ctx, s, args, true)
-	if err != nil {
-		return fmt.Errorf("Failed creating instance record: %w", err)
-	}
-
-	revert.Add(cleanup)
-	defer instOp.Done(nil)
-
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		err = tx.UpdateImageLastUseDate(ctx, args.Project, img.Fingerprint, time.Now().UTC())
-		if err != nil {
-			return fmt.Errorf("Error updating image last use date: %w", err)
-		}
-
-		return nil
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("Failed locating image %q in the cluster: %w", fingerprint, err)
 	}
 
-	pool, err := storagePools.LoadByInstance(s, inst)
+	if memberAddress == "" {
+		return nil
+	}
+
+	// The image is available from another member, let's try to import it.
+	err = instanceImageTransfer(ctx, s, projectName, projectName, fingerprint, memberAddress)
 	if err != nil {
-		return fmt.Errorf("Failed loading instance storage pool: %w", err)
+		return fmt.Errorf("Failed transferring image %q from %q: %w", fingerprint, memberAddress, err)
 	}
 
-	// Lock this operation to ensure that concurrent image operations don't conflict.
-	// Other operations will wait for this one to finish.
-	unlock, err := imageOperationLock(img.Fingerprint)
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		// As the image record already exists in the project, just add the member ID to the image.
+		return tx.AddImageToLocalNode(ctx, projectName, fingerprint)
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("Failed adding transferred image %q to local cluster member: %w", fingerprint, err)
 	}
 
-	defer unlock()
-
-	err = pool.CreateInstanceFromImage(ctx, inst, img.Fingerprint, op)
-	if err != nil {
-		return fmt.Errorf("Failed creating instance from image: %w", err)
-	}
-
-	revert.Add(func() { _ = inst.Delete(ctx, true, "", op) })
-
-	err = inst.UpdateBackupFile()
-	if err != nil {
-		return err
-	}
-
-	revert.Success()
 	return nil
 }
 
@@ -830,18 +729,28 @@ func resolveSourceImageFromCache(r *http.Request, s *state.State, tx *db.Cluster
 	// so that the caller can check access when the transaction has ended.
 	var authCheckFunc func(ctx context.Context) error
 	if sourceImage != nil && localLookupProject != targetProjectName && !sourceImage.Public {
-		// Get the effective image project based on the "features.images" value.
-		effectiveImageProject, err := project.ImageProject(r.Context(), tx.Tx(), localLookupProject)
+		imageURL, err := sourceImageURL(r.Context(), tx, localLookupProject, sourceImage.Fingerprint)
 		if err != nil {
 			return nil, nil, err
 		}
 
 		authCheckFunc = func(ctx context.Context) error {
-			return s.Authorizer.CheckPermission(ctx, entity.ImageURL(effectiveImageProject, sourceImage.Fingerprint), auth.EntitlementCanView)
+			return s.Authorizer.CheckPermission(ctx, imageURL, auth.EntitlementCanView)
 		}
 	}
 
 	return sourceImage, authCheckFunc, nil
+}
+
+// sourceImageURL returns the entity URL of the image with fingerprint that an instance source in sourceProject uses.
+func sourceImageURL(ctx context.Context, tx *db.ClusterTx, sourceProject string, fingerprint string) (*api.URL, error) {
+	// Get the effective image project based on the "features.images" value.
+	effectiveImageProject, err := project.ImageProject(ctx, tx.Tx(), sourceProject)
+	if err != nil {
+		return nil, err
+	}
+
+	return entity.ImageURL(effectiveImageProject, fingerprint), nil
 }
 
 // getSourceImageFromInstanceSource returns the image to use for an instance source.
@@ -859,12 +768,13 @@ func getSourceImageFromInstanceSource(ctx context.Context, s *state.State, tx *d
 	// If so then use the cached image fingerprint for loading the cache image profiles.
 	// As its possible for a remote cached image to have its profiles modified after download.
 	if source.ImageRegistry != "" {
-		for _, architecture := range s.OS.Architectures {
-			cachedFingerprint, err := tx.GetCachedImageSourceFingerprint(ctx, source.ImageRegistry, *imageRef, instType, architecture)
-			if err == nil && cachedFingerprint != sourceImageHash {
-				sourceImageHash = cachedFingerprint
-				break
-			}
+		cachedFingerprint, _, err := tx.FindCachedImageSourceFingerprint(ctx, source.ImageRegistry, *imageRef, instType, s.OS.Architectures)
+		if err != nil {
+			return nil, err
+		}
+
+		if cachedFingerprint != "" {
+			sourceImageHash = cachedFingerprint
 		}
 	}
 
