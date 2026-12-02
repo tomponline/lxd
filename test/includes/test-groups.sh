@@ -35,6 +35,7 @@ readonly test_group_cluster=(
     "clustering_evacuation_quorum_force"
     "clustering_evacuation_restore_operations"
     "clustering_move"
+    "clustering_ovn_forward_nat"
     "clustering_remove_members"
     "clustering_autotarget"
     "clustering_upgrade"
@@ -173,6 +174,7 @@ readonly test_group_network=(
     "network_forward"
     "network_zone"
     "network_ovn"
+    "network_ovn_forward_nat"
 )
 
 readonly test_group_standalone=(

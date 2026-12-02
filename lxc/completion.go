@@ -1153,6 +1153,75 @@ func (g *cmdGlobal) cmpNetworkForwardConfigs(networkName string, listenAddress s
 	return results, cobra.ShellCompDirectiveNoFileComp
 }
 
+// cmpNetworkForwardConfigValues completes instance targets and NICs on the network's remote and project.
+func (g *cmdGlobal) cmpNetworkForwardConfigValues(networkName string, listenAddress string, configArgs []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	key, partial, hasValue := strings.Cut(toComplete, "=")
+	if !hasValue {
+		return completionsFor([]string{"target_instance", "target_device"}, "=", toComplete), cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveNoSpace
+	}
+
+	if key != "target_instance" && key != "target_device" {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	remote, networkName, err := g.conf.ParseRemote(networkName)
+	if err != nil {
+		return handleCompletionError(err)
+	}
+
+	if key == "target_instance" {
+		names, directive := g.cmpTopLevelResourceInRemote(remote, "instance", partial)
+		for i := range names {
+			names[i] = key + "=" + names[i]
+		}
+
+		return names, directive
+	}
+
+	client, err := g.conf.GetInstanceServerWithConnectionArgs(remote, &lxd.ConnectionArgs{SkipGetServer: true})
+	if err != nil {
+		return handleCompletionError(err)
+	}
+
+	var instanceName string
+	instanceSpecified := false
+	for _, arg := range configArgs {
+		k, v, found := strings.Cut(arg, "=")
+		if found && k == "target_instance" {
+			instanceName = v
+			instanceSpecified = true
+		}
+	}
+
+	if !instanceSpecified && listenAddress != "" {
+		forward, _, err := client.GetNetworkForward(networkName, listenAddress)
+		if err != nil {
+			return handleCompletionError(err)
+		}
+
+		instanceName = forward.Config["target_instance"]
+	}
+
+	if instanceName == "" {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	instance, _, err := client.GetInstance(instanceName)
+	if err != nil {
+		return handleCompletionError(err)
+	}
+
+	var names []string
+	for name, device := range instance.ExpandedDevices {
+		if device["type"] == "nic" {
+			names = append(names, key+"="+name)
+		}
+	}
+
+	slices.Sort(names)
+	return completionsFor(names, "", toComplete), cobra.ShellCompDirectiveNoFileComp
+}
+
 // cmpNetworkForwards provides shell completion for network forwards.
 // It takes a network name and returns a list of network forwards along with a shell completion directive.
 func (g *cmdGlobal) cmpNetworkForwards(networkName string) ([]string, cobra.ShellCompDirective) {

@@ -381,6 +381,14 @@ CREATE TABLE "networks_forwards_config" (
 	UNIQUE (network_forward_id, key),
 	FOREIGN KEY (network_forward_id) REFERENCES "networks_forwards" (id) ON DELETE CASCADE
 );
+CREATE TABLE networks_forwards_instances (
+	network_forward_id INTEGER PRIMARY KEY NOT NULL,
+	instance_id INTEGER NOT NULL,
+	device_name TEXT NOT NULL,
+	FOREIGN KEY (network_forward_id) REFERENCES networks_forwards (id) ON DELETE CASCADE,
+	FOREIGN KEY (instance_id) REFERENCES instances (id) ON DELETE CASCADE
+);
+CREATE INDEX networks_forwards_instances_instance_id_idx ON networks_forwards_instances (instance_id);
 CREATE TABLE networks_load_balancer_pools (
 	id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
 	network_id INTEGER NOT NULL,

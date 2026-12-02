@@ -83,6 +83,10 @@ LXD can only set up some of the types as managed networks.
   In addition, you must create an uplink network that provides the network connection for OVN.
   As the uplink network, you should use one of the external network types or a managed LXD bridge.
 
+  A regular OVN network forward directs inbound traffic to an instance but does not use the forward's listen address for new outbound connections.
+  An {ref}`instance-targeted forward <network-forward-create-nat>` also translates the source IP of new outbound connections from the target NIC to the forward's listen address.
+  This lets external peers use the same IP address for traffic to and from that NIC.
+
   ```{tip}
   Unlike the other network types, you can create and manage an OVN network inside a {ref}`project <projects>`.
   This means that you can create your own OVN network as a non-admin user, even in a restricted project.

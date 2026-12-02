@@ -3990,13 +3990,33 @@
 			}
 		},
 		"network-forward": {
+			"forward-config": {
+				"keys": [
+					{
+						"target_device": {
+							"longdesc": "The device must be a NIC connected to the network.\nSet this key together with `target_instance` for OVN network forwards.",
+							"required": "no",
+							"shortdesc": "Target instance NIC device",
+							"type": "string"
+						}
+					},
+					{
+						"target_instance": {
+							"longdesc": "The instance must be in the network's project.\nSet this key together with `target_device` for OVN network forwards.",
+							"required": "no",
+							"shortdesc": "Instance to forward the whole listen address to",
+							"type": "string"
+						}
+					}
+				]
+			},
 			"forward-properties": {
 				"keys": [
 					{
 						"config": {
-							"longdesc": "The only supported keys are `target_address` and `user.*` custom keys.\n\nThe `target_address` key is for the default target address of the network forward.\nIt must be an IP address within the subnet of the network the forward belongs to.",
+							"longdesc": "The supported keys are `target_address`, `target_instance`, `target_device`, and `user.*` custom keys.\n\nThe `target_address` key is for the default target address of the network forward.\nIt must be an IP address within the subnet of the network the forward belongs to.\n\nFor OVN networks, `target_instance` and `target_device` target the whole listen address at an instance NIC.\nThey must be set together and cannot be combined with `target_address` or port specifications.",
 							"required": "no",
-							"shortdesc": "User-provided free-form key/value pairs",
+							"shortdesc": "Network forward configuration",
 							"type": "string set"
 						}
 					},

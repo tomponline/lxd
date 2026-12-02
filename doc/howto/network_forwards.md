@@ -24,6 +24,8 @@ This feature can be useful if you have limited external IP addresses and want to
 
 For {ref}`OVN networks <network-ovn>`, network forwards also allow an internal IP address (or specific ports on it) to be forwarded to another internal IP address (or specific ports).
 
+On an OVN network, you can also {ref}`forward an entire listen address to an instance NIC <network-forward-create-nat>` and use that address as the source for new outbound connections from the NIC.
+
 ```{tip}
 Network forwards are very similar to using a {ref}`proxy device<devices-proxy>` in NAT mode.
 
@@ -50,6 +52,7 @@ lxc network forward list lxdbr0
 
 ```{note}
 This list displays the listen address of the network forward and its default target address, if set. To view the target addresses for a network forward's ports {ref}`set in its port specifications <network-forwards-port-specifications>`, you can {ref}`show details about the network forward <network-forward-show>` or {ref}`edit the network forward <network-forward-edit>`.
+For instance-targeted OVN forwards, the `TARGET INSTANCE` column (shorthand `i`) shows `<instance>/<device>`.
 ```
 ````
 
@@ -287,6 +290,92 @@ Once you have finished setting up the network forward, click the {guilabel}`Crea
 
 ````
 `````
+
+(network-forward-create-nat)=
+### Create an instance-targeted forward in an OVN network
+
+Use NAT mode to map an entire listen IP address to one instance NIC.
+Traffic to the listen address is forwarded to the NIC, and new outbound connections from the NIC use the listen address as their source IP.
+Unlike a regular OVN forward, an instance-targeted forward cannot split traffic by port.
+
+Before creating the forward, check the following requirements:
+
+- The project must own its networks (`features.networks=true`). The target must be an instance in that project, and the target device must be a NIC connected to the OVN network.
+- Set both `target_instance` and `target_device`. Do not set `target_address` or configure port specifications.
+- Enable `ipv4.nat` or `ipv6.nat` on the OVN network for the listen address family. The NIC must have an IP address of the same family for the NAT rule to take effect.
+- Use an allowed listen address outside the OVN network's subnet and distinct from the OVN router's uplink address. The usual {ref}`listen address requirements <network-forwards-listen-addresses>`, project restrictions, and uplink IP quotas still apply.
+- A NIC can be the target of at most one instance-targeted forward per IP address family.
+
+`````{tabs}
+````{group-tab} CLI
+
+To forward an allowed address to the `eth0` device of instance `c1` on network `ovn1`, run:
+
+```bash
+lxc network forward create ovn1 192.0.2.10 target_instance=c1 target_device=eth0
+```
+
+Alternatively, to allocate a listen address automatically, use `--allocate=ipv4` or `--allocate=ipv6`. For example:
+
+```bash
+lxc network forward create ovn1 --allocate=ipv4 target_instance=c1 target_device=eth0
+```
+
+To keep the listen address but switch the target to `c2`, run:
+
+```bash
+lxc network forward set ovn1 192.0.2.10 target_instance=c2 target_device=eth0
+```
+
+````
+
+````{group-tab} API
+
+To forward an allowed address to the `eth0` device of instance `c1` on network `ovn1`, send a POST request:
+
+```bash
+lxc query --request POST /1.0/networks/ovn1/forwards --data '{
+  "listen_address": "192.0.2.10",
+  "config": {
+    "target_instance": "c1",
+    "target_device": "eth0"
+  }
+}'
+```
+
+For automatic allocation, set `listen_address` to `0.0.0.0` for IPv4 or `::` for IPv6.
+
+To keep the listen address but switch the target to `c2`, send a PATCH request:
+
+```bash
+lxc query --request PATCH /1.0/networks/ovn1/forwards/192.0.2.10 --data '{
+  "config": {
+    "target_instance": "c2"
+  }
+}'
+```
+
+````
+`````
+
+#### NAT placement
+
+On a cluster, the uplink's `ovn.ingress_mode` and the target instance's member determine where OVN handles the traffic.
+
+| Uplink ingress mode | Target instance's member | NAT placement |
+| :-- | :-- | :-- |
+| `l2proxy` (default) | Eligible to act as a gateway chassis | Distributed: the target member handles inbound and outbound traffic. |
+| `l2proxy` (default) | Not eligible to act as a gateway chassis | Centralized: the active gateway chassis handles inbound and outbound traffic. |
+| `routed` | Any member | Centralized: the active gateway chassis always handles inbound and outbound traffic. |
+
+A member is eligible if it is not evacuated and either has the `ovn-chassis` role or no member has that role.
+LXD adjusts the placement when the instance moves, the member's eligibility changes, or the uplink ingress mode changes.
+
+#### Target removal
+
+You cannot remove a NIC while a forward targets it.
+Deleting the target instance, including through a copy-based move that deletes the source, clears the target and removes its NAT rule.
+The forward stays configured and keeps its listen address reserved, so you can set a new target without allocating a new address.
 
 ### Create a forward in a bridge network
 

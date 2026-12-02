@@ -1067,6 +1067,74 @@ INSERT INTO secrets (entity_type, entity_id, type, value) SELECT 24, id, 2, 'ini
 	require.Equal(t, IdentityType(api.IdentityTypeBearerTokenInitialUI), identityType)
 }
 
+func TestNetworkForwardInstanceSchema(t *testing.T) {
+	seed := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+
+		_, err := db.Exec(`
+INSERT INTO projects (name, description) VALUES ('forward-test', '');
+INSERT INTO nodes (name, description, address, schema, api_extensions, arch) VALUES ('forward-test', '', 'forward-test', 1, 1, 1);
+INSERT INTO networks (project_id, name, description) VALUES ((SELECT id FROM projects WHERE name = 'forward-test'), 'ovn0', '');
+INSERT INTO instances (node_id, name, architecture, type, description, project_id)
+	VALUES ((SELECT id FROM nodes WHERE name = 'forward-test'), 'c1', 1, 0, '', (SELECT id FROM projects WHERE name = 'forward-test'));
+INSERT INTO networks_forwards (network_id, listen_address, description, ports)
+	VALUES ((SELECT id FROM networks WHERE name = 'ovn0'), '192.0.2.10', '', '[]');
+`)
+		require.NoError(t, err)
+	}
+
+	for _, path := range []string{"upgrade", "fresh"} {
+		t.Run(path, func(t *testing.T) {
+			var db *sql.DB
+			var err error
+			if path == "upgrade" {
+				db, err = Schema().ExerciseUpdate(93, func(db *sql.DB) {
+					seed(t, db)
+				})
+				require.NoError(t, err)
+			} else {
+				db, err = sql.Open("sqlite3", ":memory:?_foreign_keys=1")
+				require.NoError(t, err)
+				_, err = Schema().Ensure(db)
+				require.NoError(t, err)
+				seed(t, db)
+			}
+
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			_, err = db.Exec(`
+INSERT INTO networks_forwards_instances (network_forward_id, instance_id, device_name)
+	VALUES ((SELECT id FROM networks_forwards WHERE listen_address = '192.0.2.10'), (SELECT id FROM instances WHERE name = 'c1'), 'eth0')
+`)
+			require.NoError(t, err)
+
+			_, err = db.Exec(`
+INSERT INTO networks_forwards_instances (network_forward_id, instance_id, device_name)
+	VALUES ((SELECT id FROM networks_forwards WHERE listen_address = '192.0.2.10'), (SELECT id FROM instances WHERE name = 'c1'), 'eth1')
+`)
+			require.Error(t, err)
+
+			_, err = db.Exec(`UPDATE networks_forwards_instances SET instance_id = -1`)
+			require.Error(t, err)
+
+			_, err = db.Exec(`UPDATE networks_forwards_instances SET network_forward_id = -1`)
+			require.Error(t, err)
+
+			_, err = db.Exec(`DELETE FROM instances WHERE name = 'c1'`)
+			require.NoError(t, err)
+
+			var count int
+			err = db.QueryRow(`SELECT COUNT(*) FROM networks_forwards_instances`).Scan(&count)
+			require.NoError(t, err)
+			require.Zero(t, count)
+
+			err = db.QueryRow(`SELECT COUNT(*) FROM networks_forwards WHERE listen_address = '192.0.2.10'`).Scan(&count)
+			require.NoError(t, err)
+			require.Equal(t, 1, count)
+		})
+	}
+}
+
 func TestUpdateFromV91(t *testing.T) {
 	// This migration moves the legacy images_source table (server/protocol/certificate) to reference
 	// an image registry via image_registry_id. SimpleStreams sources match an existing registry

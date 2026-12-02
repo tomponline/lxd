@@ -22,6 +22,7 @@ import (
 	"github.com/canonical/lxd/lxd/instance"
 	instanceDrivers "github.com/canonical/lxd/lxd/instance/drivers"
 	"github.com/canonical/lxd/lxd/lifecycle"
+	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/operations"
 	"github.com/canonical/lxd/lxd/placement"
 	"github.com/canonical/lxd/lxd/project/limits"
@@ -1201,6 +1202,13 @@ func clusterMemberDelete(d *Daemon, r *http.Request) response.Response {
 
 		// If force is set, only show a warning instead of returning an error.
 		logger.Warn("Failed syncing images")
+	}
+
+	if force {
+		err = network.DeleteInstanceForwards(r.Context(), s, name)
+		if err != nil {
+			logger.Warn("Failed deleting member instance-targeted network forwards", logger.Ctx{"member": name, "err": err})
+		}
 	}
 
 	// First check that the node is clear from containers and images and
