@@ -4986,6 +4986,13 @@
 						}
 					},
 					{
+						"scope": {
+							"longdesc": "Determines whether `policy`/`rigor` operate on individual cluster members\n(`host`) or on failure domains as a whole (`failure-domain`).\n\nPossible values are `host` and `failure-domain`. Unset defaults to `host`,\nreproducing today's member-level behavior.\n\nIn the `failure-domain` scope, a member with no failure domain is not eligible.\nThis applies to the strict and to the permissive `rigor`. Placement fails when no\ncandidate has a failure domain.\nSee {ref}`clustering-instance-placement` for more information.",
+							"shortdesc": "Unit that the placement policy operates on",
+							"type": "string"
+						}
+					},
+					{
 						"user.*": {
 							"longdesc": "User keys can be used in search.",
 							"shortdesc": "Free form user key/value storage",
@@ -5117,6 +5124,13 @@
 							"longdesc": "Maximum number of IPv6 addresses that this project can consume from the specified uplink network.\nThis number of IPs can be consumed by networks, forwards and load balancers in this project.\n",
 							"shortdesc": "Quota of IPv6 addresses from a specified uplink network that can be used by entities in this project",
 							"type": "string"
+						}
+					},
+					{
+						"limits.placement.hosts.max": {
+							"longdesc": "Maximum number of distinct cluster members any instance in the project may\ncollectively occupy — the union of hosts that hold an instance of the project,\nstopped or running, whether or not it belongs to a placement group. Evacuated\nmembers do not count. There is no placement-group-level host-footprint bound;\nenforcement of this key is always strict, regardless of an individual placement\ngroup's `rigor`. Unset means no project-wide cap.",
+							"shortdesc": "Maximum distinct hosts any instance in the project may collectively occupy",
+							"type": "integer"
 						}
 					},
 					{
@@ -5885,6 +5899,14 @@
 							"longdesc": "Possible values are `random` and `mac`.\n\nIf set to `random`, use the random host interface name as the host name.\nIf set to `mac`, generate a host name in the form `lxd\u003cmac_address\u003e` (MAC without leading two digits).",
 							"scope": "global",
 							"shortdesc": "How to set the host name for a NIC",
+							"type": "string"
+						}
+					},
+					{
+						"instances.placement.failure_domain.exclude": {
+							"longdesc": "Comma-separated list of failure domain names to exclude from placement group scheduling.\nUnset means nothing is excluded — every known failure domain (one ever assigned to any\ncluster member) is eligible. Excluding a domain is the incident-response lever for\nkeeping all placement groups away from a domain undergoing an outage at once; every name\nmust already be a known failure domain, or the update is rejected.",
+							"scope": "global",
+							"shortdesc": "Failure domains excluded from placement",
 							"type": "string"
 						}
 					},

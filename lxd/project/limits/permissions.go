@@ -1278,6 +1278,12 @@ func AllowProjectUpdate(ctx context.Context, globalConfig *clusterConfig.Config,
 				return fmt.Errorf("Cannot change %q in project %q: %w", key, projectName, err)
 			}
 
+		case "limits.placement.hosts.max":
+			err := validateProjectMemberLimit(ctx, tx, projectName, config[key])
+			if err != nil {
+				return err
+			}
+
 		case "limits.networks":
 			// If project does not have its own networks, no need to validate limits.networks.
 			if shared.IsTrue(config["features.networks"]) {
@@ -1956,4 +1962,28 @@ func UplinkAddressQuotasExceeded(ctx context.Context, tx *db.ClusterTx, projectN
 
 	// At least one of the quotas were not exceeded.
 	return quotas.usedIPV4Addresses > quotas.quotaIPV4, quotas.usedIPV6Addresses > quotas.quotaIPV6, err
+}
+
+// validateProjectMemberLimit returns an error when the instances of the project occupy more cluster
+// members than limit, the new value of limits.placement.hosts.max, allows.
+func validateProjectMemberLimit(ctx context.Context, tx *db.ClusterTx, projectName string, limit string) error {
+	if limit == "" {
+		return nil
+	}
+
+	maxHosts, err := strconv.Atoi(limit)
+	if err != nil {
+		return api.StatusErrorf(http.StatusBadRequest, "Invalid value for \"limits.placement.hosts.max\": %w", err)
+	}
+
+	members, err := cluster.GetProjectMemberIDs(ctx, tx.Tx(), projectName)
+	if err != nil {
+		return fmt.Errorf("Failed getting the cluster members of project %q: %w", projectName, err)
+	}
+
+	if len(members) > maxHosts {
+		return api.StatusErrorf(http.StatusBadRequest, "Project %q uses %d cluster members, more than the new limits.placement.hosts.max of %d", projectName, len(members), maxHosts)
+	}
+
+	return nil
 }

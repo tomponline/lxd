@@ -1,7 +1,8 @@
-package placement
+package filters_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -12,8 +13,56 @@ import (
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/lxd/instance/instancetype"
+	"github.com/canonical/lxd/lxd/placement"
+	"github.com/canonical/lxd/lxd/placement/internal/engine"
+	"github.com/canonical/lxd/lxd/placement/internal/filters"
+	"github.com/canonical/lxd/lxd/placement/internal/models"
 	"github.com/canonical/lxd/shared/api"
+	"github.com/canonical/lxd/shared/features"
 )
+
+// applyPlacementGroupStages runs the placement-group stages and returns the candidates that remain,
+// in their tiers.
+func applyPlacementGroupStages(ctx context.Context, tx *db.ClusterTx, apiPlacementGroup *api.PlacementGroup, excludedFailureDomains []string, candidates []db.NodeInfo) (models.Candidates, error) {
+	args := &models.PlacementArgs{
+		PlacementGroup:         apiPlacementGroup,
+		ExcludedFailureDomains: excludedFailureDomains,
+	}
+
+	got := models.NewCandidates(candidates)
+	stages := []engine.Stage{
+		{
+			Condition: filters.HasPlacementGroup,
+			Filter:    filters.LoadPlacementGroupMembers,
+		},
+		{
+			Condition: filters.HasPlacementGroupAndExcludedFailureDomains,
+			Filter:    filters.FilterByClusterFailureDomains,
+		},
+		{
+			Condition: filters.HasPlacementGroup,
+			Filter:    filters.FilterByPolicyAndRigor,
+		},
+		{
+			Condition: filters.HasFailureDomainScope,
+			Filter:    filters.FilterBySpreadWithinDomain,
+		},
+	}
+
+	for _, stage := range stages {
+		if !stage.Condition(args) {
+			continue
+		}
+
+		var err error
+		got, err = stage.Filter(ctx, tx, args, got)
+		if err != nil {
+			return models.Candidates{}, err
+		}
+	}
+
+	return got, nil
+}
 
 type filteringSuite struct {
 	suite.Suite
@@ -46,16 +95,7 @@ func (s *filteringSuite) TestFilter() {
 		return filteredCandidates
 	}
 
-	candidatesOnly := func(members ...string) []db.NodeInfo {
-		filteredCandidates := make([]db.NodeInfo, 0, len(members))
-		for _, candidate := range candidates {
-			if slices.Contains(members, candidate.Name) {
-				filteredCandidates = append(filteredCandidates, candidate)
-			}
-		}
-
-		return filteredCandidates
-	}
+	candidatesOnly := func(members ...string) []db.NodeInfo { return candidatesNamed(candidates, members...) }
 
 	err := testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 		for i, node := range candidates {
@@ -81,11 +121,13 @@ func (s *filteringSuite) TestFilter() {
 		caseTearDown func()
 		want         []db.NodeInfo
 		wantErr      bool
+		strict       bool
 	}{
 		// Policy: spread
 		// Rigor: strict
 		{
-			name: "spread/strict: initial placement (no instances yet)",
+			name:   "spread/strict: initial placement (no instances yet)",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Create placement group with spread/strict policy.
@@ -120,7 +162,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "spread/strict: second instance (one member occupied)",
+			name:   "spread/strict: second instance (one member occupied)",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Create instance on member01.
@@ -155,7 +198,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "spread/strict: all members occupied should return error",
+			name:   "spread/strict: all members occupied should return error",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Add instances to all remaining members.
@@ -299,7 +343,8 @@ func (s *filteringSuite) TestFilter() {
 		// Policy: compact
 		// Rigor: strict
 		{
-			name: "compact/strict: initial placement",
+			name:   "compact/strict: initial placement",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					pgID, err := query.Create(ctx, tx.Tx(), cluster.PlacementGroupsRow{
@@ -333,7 +378,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "compact/strict: second instance must use same member",
+			name:   "compact/strict: second instance must use same member",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Place first instance on member03.
@@ -368,7 +414,8 @@ func (s *filteringSuite) TestFilter() {
 			wantErr: false,
 		},
 		{
-			name: "compact/strict: target member unavailable should return error",
+			name:   "compact/strict: target member unavailable should return error",
+			strict: true,
 			args: args{
 				candidates: candidatesWithout("member03"), // member03 not in candidates.
 				project:    "default",
@@ -390,7 +437,8 @@ func (s *filteringSuite) TestFilter() {
 			},
 		},
 		{
-			name: "compact/strict: picks member with most instances",
+			name:   "compact/strict: picks member with most instances",
+			strict: true,
 			caseSetup: func() {
 				_ = testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
 					// Create 3 instances on member01.
@@ -600,7 +648,7 @@ func (s *filteringSuite) TestFilter() {
 	}
 
 	// Prepare a placement group cache to avoid reloading the same group repeatedly.
-	pgCache := NewCache()
+	pgCache := placement.NewCache()
 
 	for i, tt := range tests {
 		s.T().Logf("Case %d: %s", i, tt.name)
@@ -615,14 +663,21 @@ func (s *filteringSuite) TestFilter() {
 				return err
 			}
 
-			got, err := Filter(ctx, tx, tt.args.candidates, *apiPlacementGroup, false)
+			got, err := applyPlacementGroupStages(ctx, tx, apiPlacementGroup, nil, tt.args.candidates)
 			if tt.wantErr {
-				s.Error(err)
+				_, isNoCandidates := errors.AsType[*filters.NoCandidatesError](err)
+				s.True(isNoCandidates, "Expected a NoCandidatesError, got: %v", err)
 				return nil
 			}
 
 			s.Require().NoError(err)
-			s.ElementsMatch(tt.want, got)
+			if tt.strict {
+				// A requirement removes the non-compliant members from every tier.
+				s.ElementsMatch(tt.want, got.All())
+			} else {
+				s.ElementsMatch(tt.want, got.Preferred())
+			}
+
 			return nil
 		})
 
@@ -630,4 +685,130 @@ func (s *filteringSuite) TestFilter() {
 			tt.caseTearDown()
 		}
 	}
+}
+
+// TestFilterScopeFailureDomain covers scope=failure-domain domain-level bucketing (unmodified
+// filterByPolicyAndRigor logic, now keyed by domain instead of member), the unassigned-member
+// exclusion rule (a candidate with no failure domain assigned is never domain-bucketable), and the
+// instances.placement.failure_domain.exclude hard exclude list, which applies regardless of
+// scope.
+func (s *filteringSuite) TestFilterScopeFailureDomain() {
+	if !features.IsEnabled(features.FailureDomainPlacement) {
+		s.T().Skip("requires LXD_FEATURES=failure_domain_placement")
+	}
+
+	testCluster, cleanup := db.NewTestCluster(s.T())
+	defer cleanup()
+
+	// 5 candidates: member01/02 in fd1, member03/04 in fd2, member05 unassigned.
+	nodeNames := []string{"member01", "member02", "member03", "member04", "member05"}
+	nodeDomains := map[string]string{
+		"member01": "fd1",
+		"member02": "fd1",
+		"member03": "fd2",
+		"member04": "fd2",
+	}
+
+	candidates := make([]db.NodeInfo, 0, len(nodeNames))
+	for i, nodeName := range nodeNames {
+		candidates = append(candidates, db.NodeInfo{
+			Name:    nodeName,
+			Address: fmt.Sprintf("198.51.100.%d", i),
+		})
+	}
+
+	candidatesOnly := func(members ...string) []db.NodeInfo { return candidatesNamed(candidates, members...) }
+
+	err := testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+		for i, node := range candidates {
+			id, err := tx.CreateNode(node.Name, node.Address)
+			s.Require().NoError(err)
+			candidates[i].ID = id
+
+			domain, ok := nodeDomains[node.Name]
+			if ok {
+				err = tx.UpdateNodeFailureDomain(ctx, id, domain)
+				s.Require().NoError(err)
+			}
+		}
+
+		return nil
+	})
+	s.Require().NoError(err)
+
+	pgCache := placement.NewCache()
+
+	createGroup := func(name, policy, rigor, scope string) {
+		err := testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+			pgID, err := query.Create(ctx, tx.Tx(), cluster.PlacementGroupsRow{
+				ProjectID: 1,
+				Name:      name,
+			})
+			s.Require().NoError(err)
+
+			config := map[string]string{
+				"policy": policy,
+				"rigor":  rigor,
+			}
+
+			if scope != "" {
+				config["scope"] = scope
+			}
+
+			err = cluster.PlacementGroupsConfigStore().Set(ctx, tx.Tx(), pgID, config)
+			s.Require().NoError(err)
+
+			return nil
+		})
+		s.Require().NoError(err)
+	}
+
+	placeInstance := func(name, node, group string) { createInstance(s.T(), testCluster, name, node, group) }
+
+	filter := func(group string, excludedFailureDomains []string) (models.Candidates, error) {
+		var got models.Candidates
+		err := testCluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+			apiPlacementGroup, err := pgCache.Get(ctx, tx, group, "default")
+			if err != nil {
+				return err
+			}
+
+			got, err = applyPlacementGroupStages(ctx, tx, apiPlacementGroup, excludedFailureDomains, candidates)
+			return err
+		})
+
+		return got, err
+	}
+
+	// scope=failure-domain, spread/strict, no instances yet: both domains are compliant, but the
+	// unassigned member05 is never domain-bucketable and is excluded regardless.
+	createGroup("pg-fd-spread-strict", api.PlacementPolicySpread, api.PlacementRigorStrict, api.PlacementScopeFailureDomain)
+	got, err := filter("pg-fd-spread-strict", nil)
+	s.Require().NoError(err)
+	s.ElementsMatch(candidatesOnly("member01", "member02", "member03", "member04"), got.All())
+
+	// One instance lands in fd1: strict spread now excludes fd1 entirely (at most one instance
+	// per domain), leaving only fd2's members compliant.
+	placeInstance("c1", "member01", "pg-fd-spread-strict")
+	got, err = filter("pg-fd-spread-strict", nil)
+	s.Require().NoError(err)
+	s.ElementsMatch(candidatesOnly("member03", "member04"), got.All())
+
+	// scope=failure-domain, compact/strict: the domain with the most instances is selected (fd1,
+	// unmodified domain-level logic), but host selection within it always defaults to spreading,
+	// unconditionally -- so the only compliant host is member02, the one not yet used, even
+	// though the group's own policy is compact.
+	createGroup("pg-fd-compact-strict", api.PlacementPolicyCompact, api.PlacementRigorStrict, api.PlacementScopeFailureDomain)
+	placeInstance("c2", "member01", "pg-fd-compact-strict")
+	got, err = filter("pg-fd-compact-strict", nil)
+	s.Require().NoError(err)
+	s.ElementsMatch(candidatesOnly("member02"), got.Preferred())
+
+	// instances.placement.failure_domain.exclude hard-filters candidates regardless of scope: a
+	// scope=host group never sees members in an excluded domain. The unassigned member05 is in no
+	// excluded domain, so it stays.
+	createGroup("pg-host-no-override", api.PlacementPolicySpread, api.PlacementRigorPermissive, "")
+	got, err = filter("pg-host-no-override", []string{"fd2"})
+	s.Require().NoError(err)
+	s.ElementsMatch(candidatesOnly("member01", "member02", "member05"), got.All())
 }

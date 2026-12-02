@@ -2,6 +2,7 @@ package limits_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/canonical/lxd/lxd/auth/drivers"
+	clusterConfig "github.com/canonical/lxd/lxd/cluster/config"
 	"github.com/canonical/lxd/lxd/db"
 	"github.com/canonical/lxd/lxd/db/cluster"
 	"github.com/canonical/lxd/lxd/identity"
@@ -531,4 +533,48 @@ func TestGetImageSpaceBudget_ExcludeInstance(t *testing.T) {
 			assert.Equal(t, tt.want, budget)
 		})
 	}
+}
+
+// TestAllowProjectUpdatePlacementHostsMax asserts limits.placement.hosts.max cannot drop below the
+// number of cluster members that the instances of the project use.
+func TestAllowProjectUpdatePlacementHostsMax(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	for i, name := range []string{"member01", "member02"} {
+		_, err := tx.CreateNode(name, fmt.Sprintf("192.0.2.%d:8443", i+1))
+		require.NoError(t, err)
+
+		_, err = cluster.CreateInstance(ctx, tx.Tx(), cluster.Instance{
+			Name:         fmt.Sprintf("c%d", i+1),
+			Node:         name,
+			Project:      "default",
+			Type:         instancetype.Container,
+			Architecture: 1,
+		})
+		require.NoError(t, err)
+	}
+
+	globalConfig, err := clusterConfig.Load(ctx, tx)
+	require.NoError(t, err)
+
+	update := func(limit string) error {
+		config := map[string]string{}
+		if limit != "" {
+			config["limits.placement.hosts.max"] = limit
+		}
+
+		return limits.AllowProjectUpdate(ctx, globalConfig, tx, "default", config, []string{"limits.placement.hosts.max"})
+	}
+
+	// The project uses two members.
+	require.NoError(t, update(""))
+	require.NoError(t, update("2"))
+
+	err = update("1")
+	require.True(t, api.StatusErrorCheck(err, http.StatusBadRequest), "a limit below the footprint is a client error, got: %v", err)
+
+	err = update("many")
+	require.True(t, api.StatusErrorCheck(err, http.StatusBadRequest), "an invalid limit is a client error, got: %v", err)
 }

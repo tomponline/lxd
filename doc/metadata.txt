@@ -4459,6 +4459,21 @@ Possible values are `strict` and `permissive`.
 See {ref}`clustering-instance-placement` for more information.
 ```
 
+```{config:option} scope placement-group-placement-group
+:shortdesc: "Unit that the placement policy operates on"
+:type: "string"
+Determines whether `policy`/`rigor` operate on individual cluster members
+(`host`) or on failure domains as a whole (`failure-domain`).
+
+Possible values are `host` and `failure-domain`. Unset defaults to `host`,
+reproducing today's member-level behavior.
+
+In the `failure-domain` scope, a member with no failure domain is not eligible.
+This applies to the strict and to the permissive `rigor`. Placement fails when no
+candidate has a failure domain.
+See {ref}`clustering-instance-placement` for more information.
+```
+
 ```{config:option} user.* placement-group-placement-group
 :shortdesc: "Free form user key/value storage"
 :type: "string"
@@ -4578,6 +4593,17 @@ This number of IPs can be consumed by networks, forwards and load balancers in t
 Maximum number of IPv6 addresses that this project can consume from the specified uplink network.
 This number of IPs can be consumed by networks, forwards and load balancers in this project.
 
+```
+
+```{config:option} limits.placement.hosts.max project-limits
+:shortdesc: "Maximum distinct hosts any instance in the project may collectively occupy"
+:type: "integer"
+Maximum number of distinct cluster members any instance in the project may
+collectively occupy — the union of hosts that hold an instance of the project,
+stopped or running, whether or not it belongs to a placement group. Evacuated
+members do not count. There is no placement-group-level host-footprint bound;
+enforcement of this key is always strict, regardless of an individual placement
+group's `rigor`. Unset means no project-wide cap.
 ```
 
 ```{config:option} limits.processes project-limits
@@ -5299,6 +5325,17 @@ Possible values are `random` and `mac`.
 
 If set to `random`, use the random host interface name as the host name.
 If set to `mac`, generate a host name in the form `lxd<mac_address>` (MAC without leading two digits).
+```
+
+```{config:option} instances.placement.failure_domain.exclude server-miscellaneous
+:scope: "global"
+:shortdesc: "Failure domains excluded from placement"
+:type: "string"
+Comma-separated list of failure domain names to exclude from placement group scheduling.
+Unset means nothing is excluded — every known failure domain (one ever assigned to any
+cluster member) is eligible. Excluding a domain is the incident-response lever for
+keeping all placement groups away from a domain undergoing an outage at once; every name
+must already be a known failure domain, or the update is rejected.
 ```
 
 ```{config:option} network.ovn.ca_cert server-miscellaneous

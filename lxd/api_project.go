@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -38,6 +39,7 @@ import (
 	"github.com/canonical/lxd/shared"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
+	"github.com/canonical/lxd/shared/features"
 	"github.com/canonical/lxd/shared/logger"
 	"github.com/canonical/lxd/shared/validate"
 	"github.com/canonical/lxd/shared/version"
@@ -351,7 +353,7 @@ func projectsPost(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Validate the configuration.
-	err = projectValidateConfig(r.Context(), s, project.Config, project.Network, project.Name)
+	err = projectValidateConfig(r.Context(), s, project.Config, project.Network, project.Name, nil)
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -825,7 +827,7 @@ func projectChange(ctx context.Context, s *state.State, project *api.Project, re
 	}
 
 	// Validate the configuration.
-	err := projectValidateConfig(ctx, s, req.Config, "", project.Name)
+	err := projectValidateConfig(ctx, s, req.Config, "", project.Name, project.Config)
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -1896,7 +1898,7 @@ func isEitherAllowOrBlockOrManaged(value string) error {
 // projectValidateConfig validates whether project config keys follow the expected format.
 // Any value checks that rely on the state of the database should be performed on AllowProjectUpdate,
 // so that we are performing these checks and updating the project in a single transaction.
-func projectValidateConfig(ctx context.Context, s *state.State, config map[string]string, defaultNetwork string, projectName string) error {
+func projectValidateConfig(ctx context.Context, s *state.State, config map[string]string, defaultNetwork string, projectName string, current map[string]string) error {
 	// Validate the project configuration.
 	projectConfigKeys := map[string]func(value string) error{
 		// lxdmeta:generate(entities=project; group=specific; key=backups.compression_algorithm)
@@ -2308,6 +2310,24 @@ func projectValidateConfig(ctx context.Context, s *state.State, config map[strin
 			// Rejected here rather than during promotion or demotion.
 			return validateReplicationClusterLink(ctx, s, value)
 		}),
+	}
+
+	// limits.placement.hosts.max is rejected below as an unknown key while the feature preview is off,
+	// except to keep or remove a value stored in current while the preview was on.
+	if features.IsEnabled(features.FailureDomainPlacement) {
+		// lxdmeta:generate(entities=project; group=limits; key=limits.placement.hosts.max)
+		// Maximum number of distinct cluster members any instance in the project may
+		// collectively occupy — the union of hosts that hold an instance of the project,
+		// stopped or running, whether or not it belongs to a placement group. Evacuated
+		// members do not count. There is no placement-group-level host-footprint bound;
+		// enforcement of this key is always strict, regardless of an individual placement
+		// group's `rigor`. Unset means no project-wide cap.
+		// ---
+		//  type: integer
+		//  shortdesc: Maximum distinct hosts any instance in the project may collectively occupy
+		projectConfigKeys["limits.placement.hosts.max"] = validate.Optional(validate.IsInRange(1, math.MaxInt32))
+	} else if current["limits.placement.hosts.max"] != "" && (config["limits.placement.hosts.max"] == "" || config["limits.placement.hosts.max"] == current["limits.placement.hosts.max"]) {
+		projectConfigKeys["limits.placement.hosts.max"] = validate.IsAny
 	}
 
 	// Add the storage pool keys.

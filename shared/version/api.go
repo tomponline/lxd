@@ -524,6 +524,7 @@ var APIExtensions = []string{
 	"instance_nic_p2p_peer_hotplug",
 	"cluster_constituents",
 	"network_forward_instance_nat",
+	"cluster_failure_domains",
 }
 
 func init() {

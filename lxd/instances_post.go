@@ -31,6 +31,7 @@ import (
 	"github.com/canonical/lxd/lxd/instance/instancetype"
 	"github.com/canonical/lxd/lxd/instance/operationlock"
 	"github.com/canonical/lxd/lxd/operations"
+	"github.com/canonical/lxd/lxd/placement"
 	"github.com/canonical/lxd/lxd/project"
 	"github.com/canonical/lxd/lxd/project/limits"
 	"github.com/canonical/lxd/lxd/registry"
@@ -1871,6 +1872,16 @@ func instancesPost(d *Daemon, r *http.Request) response.Response {
 		if s.ServerClustered && !clusterNotification && targetMemberInfo == nil {
 			targetMemberInfo, placementGroupName, err = instancesPostPlace(ctx, s, tx, createInput, sourceInst, allMembers, targetGroupName)
 			if err != nil {
+				return err
+			}
+		} else if s.ServerClustered && !clusterNotification {
+			// An explicit target skips placement, but not the member limit of the project.
+			err = placement.CheckProjectMemberLimit(ctx, tx, *targetMemberInfo, *targetProject)
+			if err != nil {
+				if errors.Is(err, placement.ErrNoEligibleCandidate) {
+					return api.StatusErrorf(http.StatusConflict, "%w", err)
+				}
+
 				return err
 			}
 		}

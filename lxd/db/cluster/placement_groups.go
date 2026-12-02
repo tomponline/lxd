@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
 	"github.com/canonical/lxd/lxd/db/query"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/entity"
+	"github.com/canonical/lxd/shared/features"
 )
 
 // PlacementGroupsRow represents a single row of the placement_groups table.
@@ -100,9 +102,17 @@ func GetPlacementGroupsAndURLs(ctx context.Context, tx *sql.Tx, projectName *str
 
 // ToAPI converts the [PlacementGroup] to an [api.PlacementGroup], querying for extra data as necessary.
 func (p *PlacementGroup) ToAPI(configs map[int64]map[string]string) *api.PlacementGroup {
-	config := configs[p.Row.ID]
+	config := maps.Clone(configs[p.Row.ID])
 	if config == nil {
 		config = map[string]string{}
+	}
+
+	// The scope key exists only while the failure_domain_placement preview is on: default it to host
+	// for groups created before the key, and hide a stored value while the preview is off.
+	if !features.IsEnabled(features.FailureDomainPlacement) {
+		delete(config, "scope")
+	} else if config["scope"] == "" {
+		config["scope"] = api.PlacementScopeHost
 	}
 
 	return &api.PlacementGroup{
@@ -245,4 +255,34 @@ AND COALESCE(
 	}
 
 	return result, nil
+}
+
+// memberStateEvacuated is the nodes.state value of an evacuated member, db.ClusterMemberStateEvacuated.
+const memberStateEvacuated = 2
+
+// GetProjectMemberIDs returns the IDs of the cluster members that host an instance of the project.
+// Evacuated members are left out, because they cannot run an instance until they are restored.
+func GetProjectMemberIDs(ctx context.Context, tx *sql.Tx, projectName string) (map[int64]struct{}, error) {
+	q := `SELECT DISTINCT instances.node_id
+FROM instances
+JOIN projects ON instances.project_id = projects.id
+JOIN nodes ON instances.node_id = nodes.id
+WHERE projects.name = ? AND nodes.state != ?`
+
+	members := make(map[int64]struct{})
+	err := query.Scan(ctx, tx, q, func(scan func(dest ...any) error) error {
+		var nodeID int64
+		err := scan(&nodeID)
+		if err != nil {
+			return err
+		}
+
+		members[nodeID] = struct{}{}
+		return nil
+	}, projectName, memberStateEvacuated)
+	if err != nil {
+		return nil, err
+	}
+
+	return members, nil
 }
