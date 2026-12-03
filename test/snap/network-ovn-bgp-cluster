@@ -3,6 +3,7 @@
 . "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../local-snap.sh" || return 1
 set -euo pipefail
 
+install_ovn
 install_lxd
 pool=bgp-test-pool
 bridge=bgp-test-mgmt
@@ -25,7 +26,7 @@ wait_exits() {
 }
 
 for name in bgp-m1 bgp-m2; do
-    lxc launch "${TEST_IMG:-ubuntu-minimal-daily:24.04}" "${name}" --vm -s "${pool}" -n "${bridge}" -c limits.memory=1792MiB -c limits.cpu=2
+    lxc launch "${TEST_IMG:-ubuntu-minimal-daily:24.04}" "${name}" --vm -s "${pool}" -n "${bridge}" -c limits.memory=1536MiB -c limits.cpu=2
     waitInstanceBooted "${name}"
     # Minimal Ubuntu guests may package VRF separately from the running kernel.
     # shellcheck disable=SC2016 # Resolve the kernel version inside the guest.
@@ -51,6 +52,19 @@ done
 
 guest bgp-m1 -- microovn cluster bootstrap
 guest bgp-m2 -- microovn cluster join "$(guest bgp-m1 -- microovn cluster add bgp-m2)"
+
+# Give both gateways a tunnel to the endpoint even when the other gateway is offline.
+lxc launch "${TEST_IMG:-ubuntu-minimal-daily:24.04}" bgp-compute --vm -s "${pool}" -n "${bridge}" -c limits.memory=1280MiB -c limits.cpu=1
+waitInstanceBooted bgp-compute
+# shellcheck disable=SC2016 # Resolve the running compute guest's kernel version.
+timeout 900 lxc exec -T -n bgp-compute -- sh -ec '
+    if ! modprobe -n openvswitch >/dev/null 2>&1; then
+        apt-get update
+        apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+    fi
+    modprobe openvswitch'
+guest bgp-compute -- snap install microovn --channel=latest/edge
+guest bgp-compute -- microovn cluster join "$(guest bgp-m1 -- microovn cluster add bgp-compute)"
 for name in bgp-m1 bgp-m2; do
     guest "${name}" -- snap restart lxd
     guest "${name}" -- lxd waitready --timeout=90
@@ -114,12 +128,16 @@ done
 cms network unset ext mtu
 test "$(nb lr-route-list lr-prova-transit)" = "${routes}"
 test "$(nb get Logical_Router lr-prova-transit static_routes)" = "${route_ids}"
+# shellcheck source=/dev/null
+source "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../includes/ovn-bgp-failover.sh"
+test_gateway_outage
 cms network delete ext
 test -z "$(nb --if-exists get Logical_Router lr-prova-transit _uuid)"
 for name in bgp-m1 bgp-m2; do
     guest "${name}" -- test ! -e /sys/class/net/bgp-prova
     lxc delete -f "${name}"
 done
+lxc delete -f bgp-compute
 lxc network delete "${bridge}"
 lxc storage delete "${pool}"
 

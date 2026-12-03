@@ -60,9 +60,12 @@ protocol static v6 { ipv6; route ::/0 blackhole; }
 protocol radv tor_discovery { interface "tor0" { min ra interval 3; max ra interval 4; default lifetime 12; }; }
 protocol bgp tor_peer {
   local as 64513; neighbor range fe80::/10 as 64512; interface "tor0"; passive on;
-  ipv4 { extended next hop on; import none; export where net.len = 0; };
-  ipv6 { import none; export where net.len = 0; };
+  # Accept all non-default routes so a tenant prefix leak is visible to the test.
+  ipv4 { extended next hop on; import where net.len > 0; export where net.len = 0; };
+  ipv6 { import where net.len > 0; export where net.len = 0; };
 }
+protocol kernel to_guests4 { ipv4 { import none; export where source = RTS_BGP; }; }
+protocol kernel to_guests6 { ipv6 { import none; export where source = RTS_BGP; }; }
 EOF
 cat > "${bgp_dir}/host.conf" <<'EOF'
 router id 192.0.2.2;
@@ -74,11 +77,17 @@ protocol radv host_discovery {
 }
 protocol kernel learn4 { vrf "bgp-prova-l"; kernel table 1501; ipv4 { import none; export where net.len = 0; }; }
 protocol kernel learn6 { vrf "bgp-prova-l"; kernel table 1501; ipv6 { import none; export where net.len = 0; }; }
+ipv4 table public4;
+ipv6 table public6;
+protocol kernel local4 { vrf "bgp-prova-e"; kernel table 201; learn; ipv4 { table public4; import where net.len > 0 && krt_source = 84 && krt_metric = 100; export none; }; }
+protocol kernel local6 { vrf "bgp-prova-e"; kernel table 201; learn; ipv6 { table public6; import where net.len > 0 && krt_source = 84 && krt_metric = 100; export none; }; }
+protocol pipe pipe4 { table public4; peer table master4; import none; export all; }
+protocol pipe pipe6 { table public6; peer table master6; import none; export all; }
 protocol bgp uplink {
   vrf "bgp-prova-l"; local as 64512; neighbor range fe80::/10 as 64513; interface "bgp-prova";
   direct; neighbors { table peers; export all; }; connect retry time 2;
-  ipv4 { extended next hop on; import where net.len = 0; export none; };
-  ipv6 { import where net.len = 0; export none; };
+  ipv4 { extended next hop on; next hop self; import where net.len = 0; export where proto = "local4" && source = RTS_INHERIT; };
+  ipv6 { next hop self; import where net.len = 0; export where proto = "local6" && source = RTS_INHERIT; };
 }
 EOF
 "${bird}" -p -c "${bgp_dir}/host.conf"
@@ -136,6 +145,140 @@ if lxc network create bgpbad --type=ovn-bgp provider=prova parent="${parent}" vl
 fi
 test "$(nb get Logical_Router lr-prova-transit _uuid)" = "${uuid_a}"
 
+echo '==> Attach two tenants; advertise and withdraw their public addresses independently'
+lxc network set bgpa ipv4.routes=198.51.100.0/24 ipv4.ovn.ranges=198.51.100.2-198.51.100.9 ipv6.routes=2001:db8:501::/64 ipv6.ovn.ranges=2001:db8:501::2-2001:db8:501::9
+lxc network create tenant1 --type=ovn network=bgpa ipv4.address=10.50.0.1/24 ipv4.nat=true ipv6.address=fd42:50::1/64 ipv6.nat=true ipv6.dhcp.stateful=true
+lxc network create tenant2 --type=ovn network=bgpa ipv4.address=10.51.0.1/24 ipv4.nat=true ipv6.address=none
+if lxc network delete bgpa; then echo 'Deleted referenced uplink'; exit 1; fi
+wait_public() {
+    local family=$1 address=$2 expected=$3 route
+    for _ in $(seq 60); do
+        route=$(ip -n bgp-tor -"${family}" route show proto bird exact "${address}")
+        if { [ "${expected}" = present ] && [ -n "${route}" ]; } || { [ "${expected}" = absent ] && [ -z "${route}" ]; }; then return 0; fi
+        sleep 1
+    done
+    ip -n bgp-tor -"${family}" route show
+    return 1
+}
+wait_public 4 198.51.100.2/32 present
+wait_public 6 2001:db8:501::2/128 present
+wait_public 4 198.51.100.3/32 present
+echo '==> Reject duplicate gateway reservations, exhausted quota and pool edits that strand tenants'
+if lxc network set tenant2 volatile.network.ipv4.address=198.51.100.2; then echo 'Accepted another tenant gateway'; exit 1; fi
+test "$(lxc network get tenant2 volatile.network.ipv4.address)" = 198.51.100.3
+lxc project set default limits.networks.uplink_ips.ipv4.bgpa=2
+if lxc network create overquota --type=ovn network=bgpa ipv4.address=10.52.0.1/24 ipv4.nat=true ipv6.address=none volatile.network.ipv4.address=198.51.100.8; then echo 'Accepted explicit allocation over quota'; exit 1; fi
+lxc network set tenant2 dns.domain=tenant2.test
+test "$(lxc network get tenant2 volatile.network.ipv4.address)" = 198.51.100.3
+lxc project unset default limits.networks.uplink_ips.ipv4.bgpa
+if lxc network set bgpa ipv4.ovn.ranges=198.51.100.3-198.51.100.9 mtu=1400; then echo 'Removed a live gateway from its pool'; exit 1; fi
+test "$(lxc network get bgpa ipv4.ovn.ranges)" = 198.51.100.2-198.51.100.9
+test "$(cat /sys/class/net/bgp-prova/mtu)" = 1500
+test "$(cat /sys/class/net/bgp-prova-b/mtu)" = 1500
+lxc network forward create tenant1 198.51.100.40 target_address=10.50.0.10
+wait_public 4 198.51.100.40/32 present
+if lxc network set bgpa ipv4.routes=198.51.100.0/27; then echo 'Removed a live forward from its pool'; exit 1; fi
+wait_public 4 198.51.100.2/32 present
+wait_public 4 198.51.100.40/32 present
+
+echo '==> Verify dual-stack tenant egress, port forwarding and a load balancer through the ToR'
+lxc storage create transit-test-pool dir
+lxc init "${TEST_IMG:-ubuntu-minimal-daily:24.04}" tenant-guest -s transit-test-pool
+lxc config device add tenant-guest eth0 nic network=tenant1 name=eth0 ipv4.address=10.50.0.10 ipv6.address=fd42:50::10
+lxc start tenant-guest
+waitInstanceBooted tenant-guest
+ip -n bgp-tor address add 203.0.113.1/32 dev lo
+ip -n bgp-tor address add 2001:db8:ffff::1/128 dev lo
+lxc exec -T -n tenant-guest -- timeout 20 python3 -c 'import socket; s=socket.socket(); s.bind(("10.50.0.10",0))'
+lxc exec -T -n tenant-guest -- systemd-run --unit=test-transit-http python3 -m http.server 8080 --bind ::
+lxc network load-balancer create tenant1 2001:db8:501::42
+lxc network load-balancer backend add tenant1 2001:db8:501::42 web fd42:50::10 8080
+lxc network load-balancer port add tenant1 2001:db8:501::42 tcp 80 target_backend=web
+wait_public 6 2001:db8:501::42/128 present
+if lxc network set bgpa ipv6.routes=2001:db8:501::/124; then echo 'Removed a live load balancer from its pool'; exit 1; fi
+curl_args=(--noproxy '*' --silent --show-error --fail --max-time 4 --retry 3 --retry-all-errors --output /dev/null)
+ip netns exec bgp-tor curl "${curl_args[@]}" --interface 203.0.113.1 http://198.51.100.40:8080/
+ip netns exec bgp-tor curl "${curl_args[@]}" --interface 2001:db8:ffff::1 'http://[2001:db8:501::42]/'
+# Report each client's source address as actually received at the fabric side.
+ip netns exec bgp-tor python3 -u -c 'import socket
+for family, addr in [(socket.AF_INET, "203.0.113.1"), (socket.AF_INET6, "2001:db8:ffff::1")]:
+    with socket.socket(family) as server:
+        server.settimeout(30); server.bind((addr, 8080)); server.listen()
+        conn, peer = server.accept(); conn.sendall(peer[0].encode()); conn.close()' &
+reflector=$!
+lxc exec -T -n tenant-guest -- timeout 25 python3 -c 'import socket,time
+for addr,expected in [("203.0.113.1","198.51.100.2"), ("2001:db8:ffff::1","2001:db8:501::2")]:
+    for attempt in range(5):
+        try: s=socket.create_connection((addr,8080),timeout=3); break
+        except ConnectionRefusedError: time.sleep(0.2)
+    with s: assert s.recv(128).decode()==expected'
+wait "${reflector}"
+
+echo '==> Permit private tenant traffic only while both sides of the peer exist'
+lxc init "${TEST_IMG:-ubuntu-minimal-daily:24.04}" peer-guest -s transit-test-pool
+lxc config device add peer-guest eth0 nic network=tenant2 name=eth0 ipv4.address=10.51.0.10
+lxc start peer-guest
+waitInstanceBooted peer-guest
+peer_probe() {
+    lxc exec -T -n peer-guest -- python3 -c 'import socket, sys
+with socket.socket() as conn:
+    conn.settimeout(3)
+    conn.bind(("10.51.0.10", 0))
+    reachable = conn.connect_ex(("10.50.0.10", 8080)) == 0
+    assert reachable == (sys.argv[1] == "connected"), (sys.argv[1], reachable)
+    if reachable:
+        conn.sendall(b"GET / HTTP/1.0\r\n\r\n"); assert b"200" in conn.recv(128)' "$1"
+}
+check_public_only() {
+    local routes
+    routes=$(ip -n bgp-tor -j -4 route show proto bird)
+    jq -e 'map(.dst) | sort == ["198.51.100.2", "198.51.100.3", "198.51.100.40"]' <<<"${routes}"
+    routes=$(ip -n bgp-tor -j -6 route show proto bird)
+    jq -e 'map(.dst) | sort == ["2001:db8:501::2", "2001:db8:501::42"]' <<<"${routes}"
+}
+peer_probe isolated
+lxc network peer create tenant1 to-tenant2 tenant2
+lxc network peer create tenant2 to-tenant1 tenant1
+nb --wait=hv sync
+peer_probe connected
+check_public_only
+# A peer destination is exempt from gateway steering, but still subject to
+# the tenant router's higher-priority source check. Evaluate it in OVN's trace model.
+peer_int=$(nb --bare --columns=name find Logical_Router_Port 'networks{>=}"10.50.0.1/24"')
+peer_mac=$(nb --bare --columns=mac find Logical_Router_Port "name=${peer_int}")
+for packet in 'ip4.src == 192.0.2.10 && ip4.dst == 10.51.0.10' 'ip6.src == 2001:db8::10 && ip6.dst == fd42:50::10'; do
+    trace=$(timeout 15 microovn.ovn-trace --detailed "${peer_int%-lrp-int}" "inport == \"${peer_int}\" && eth.src == 02:00:00:00:00:01 && eth.dst == ${peer_mac} && ${packet} && ip.ttl == 64")
+    if ! grep -A1 -E 'lr_in_policy.*priority 500' <<<"${trace}" | grep -wF 'drop;'; then
+        echo "${trace}" >&2
+        exit 1
+    fi
+done
+lxc network peer delete tenant2 to-tenant1
+nb --wait=hv sync
+peer_probe isolated
+check_public_only
+lxc network peer delete tenant1 to-tenant2
+lxc delete -f peer-guest
+echo '==> Keep the configured VIP advertised after its last backend is removed'
+lxc network load-balancer port remove tenant1 2001:db8:501::42 tcp 80
+lxc network load-balancer backend remove tenant1 2001:db8:501::42 web
+nb --wait=hv sync
+ip -6 route show table 201 proto 84 exact 2001:db8:501::42/128 | grep -wF 'metric 100'
+wait_public 6 2001:db8:501::42/128 present
+lxc network load-balancer delete tenant1 2001:db8:501::42
+wait_public 6 2001:db8:501::42/128 absent
+lxc delete -f tenant-guest
+lxc storage delete transit-test-pool
+lxc network forward delete tenant1 198.51.100.40
+wait_public 4 198.51.100.40/32 absent
+lxc network delete tenant1
+wait_public 4 198.51.100.2/32 absent
+wait_public 6 2001:db8:501::2/128 absent
+wait_public 4 198.51.100.3/32 present
+lxc network delete tenant2
+wait_public 4 198.51.100.3/32 absent
+test "$(nb get Logical_Router lr-prova-transit _uuid)" = "${uuid_a}"
+wait_defaults "${defaults}"
 echo '==> Remove owned links and mappings, retaining the other provider and both VRFs'
 "${birdc}" -s "${bgp_dir}/tor.sock" down
 wait_defaults ''
