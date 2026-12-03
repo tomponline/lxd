@@ -42,22 +42,21 @@ func (c *ClusterTx) GetNetworksLocalConfig(ctx context.Context) (map[string]map[
 }
 
 // NetworkNodeParent describes how a network attaches to a parent interface on a
-// given cluster member. Parent is the node-specific parent interface and VLAN is
-// the network's global VLAN setting (empty if unset).
+// given cluster member. VLAN is empty for an untagged parent.
 type NetworkNodeParent struct {
 	Parent string
 	VLAN   string
 }
 
-// GetNetworksNodeParent returns a map associating each node ID in a cluster to networks and their
-// node-specific parent interface together with the network's global VLAN setting.
-// If a network has no parent, it is omitted.
+// GetNetworksNodeParent returns the parent interface and effective VLAN of each network on each member.
 func (c *ClusterTx) GetNetworksNodeParent(ctx context.Context) (map[int64]map[string]NetworkNodeParent, error) {
 	query := `
-   SELECT COALESCE(networks_config.node_id, 0), networks.name, networks_config.key, networks_config.value
-   FROM networks_config
-   JOIN networks ON networks.id=networks_config.network_id
-   WHERE networks_config.key IN ("parent", "vlan")`
+   SELECT p.node_id, networks.name, p.value, COALESCE(local_vlan.value, global_vlan.value, '')
+   FROM networks_config AS p
+   JOIN networks ON networks.id=p.network_id
+   LEFT JOIN networks_config AS local_vlan ON local_vlan.network_id=p.network_id AND local_vlan.node_id=p.node_id AND local_vlan.key='vlan'
+   LEFT JOIN networks_config AS global_vlan ON global_vlan.network_id=p.network_id AND global_vlan.node_id IS NULL AND global_vlan.key='vlan'
+   WHERE p.key='parent' AND p.node_id IS NOT NULL AND p.value != ''`
 
 	rows, err := c.tx.QueryContext(ctx, query)
 	if err != nil {
@@ -66,59 +65,30 @@ func (c *ClusterTx) GetNetworksNodeParent(ctx context.Context) (map[int64]map[st
 
 	defer func() { _ = rows.Close() }()
 
-	nodesNetworksParent := make(map[int64]map[string]string) // Node ID to network name to node-specific parent.
-	networksVLAN := make(map[string]string)                  // Network name to global VLAN setting.
+	nodesNetworks := make(map[int64]map[string]NetworkNodeParent)
 
 	for rows.Next() {
 		var (
 			nodeID      int64
 			networkName string
-			key         string
-			value       string
+			parent      NetworkNodeParent
 		)
 
-		err = rows.Scan(&nodeID, &networkName, &key, &value)
+		err = rows.Scan(&nodeID, &networkName, &parent.Parent, &parent.VLAN)
 		if err != nil {
 			return nil, err
 		}
 
-		if networkName == "" || value == "" {
-			continue
+		if nodesNetworks[nodeID] == nil {
+			nodesNetworks[nodeID] = map[string]NetworkNodeParent{}
 		}
 
-		switch key {
-		case "parent":
-			// The parent is node-specific, so it must have a node ID.
-			if nodeID == 0 {
-				continue
-			}
-
-			_, nodeInMap := nodesNetworksParent[nodeID]
-			if !nodeInMap {
-				nodesNetworksParent[nodeID] = map[string]string{}
-			}
-
-			nodesNetworksParent[nodeID][networkName] = value
-		case "vlan":
-			// The VLAN is a global setting shared across all cluster members.
-			networksVLAN[networkName] = value
-		}
+		nodesNetworks[nodeID][networkName] = parent
 	}
 
 	err = rows.Err()
 	if err != nil {
 		return nil, err
-	}
-
-	nodesNetworks := make(map[int64]map[string]NetworkNodeParent, len(nodesNetworksParent))
-	for nodeID, networksParent := range nodesNetworksParent {
-		nodesNetworks[nodeID] = make(map[string]NetworkNodeParent, len(networksParent))
-		for networkName, parent := range networksParent {
-			nodesNetworks[nodeID][networkName] = NetworkNodeParent{
-				Parent: parent,
-				VLAN:   networksVLAN[networkName],
-			}
-		}
 	}
 
 	return nodesNetworks, nil
@@ -226,7 +196,7 @@ func (c *ClusterTx) getCreatedNetworks(ctx context.Context, projectName string) 
 
 		// Populate Status and Type fields by converting from DB values.
 		network.Status = NetworkStateToAPIStatus(networkState)
-		networkFillType(&network, networkType)
+		network.Type = networkType.String()
 
 		if projectNetworks[projectName] != nil {
 			projectNetworks[projectName][networkID] = network
@@ -307,7 +277,17 @@ func (c *ClusterTx) GetNetworkNameAndProjectWithID(ctx context.Context, networkI
 
 // CreateNetworkConfig adds a new entry in the networks_config table.
 func (c *ClusterTx) CreateNetworkConfig(networkID, nodeID int64, config map[string]string) error {
-	return networkConfigAdd(c.tx, networkID, nodeID, config)
+	if len(config) == 0 {
+		return nil
+	}
+
+	var networkType NetworkType
+	err := c.tx.QueryRow("SELECT type FROM networks WHERE id=?", networkID).Scan(&networkType)
+	if err != nil {
+		return err
+	}
+
+	return networkConfigAdd(c.tx, networkID, nodeID, networkType.String(), config)
 }
 
 // NetworkNodeJoin adds a new entry in the networks_nodes table.
@@ -446,7 +426,7 @@ func (c *ClusterTx) CreatePendingNetwork(ctx context.Context, node string, proje
 		return err
 	}
 
-	err = c.CreateNetworkConfig(networkID, nodeInfo.ID, conf)
+	err = networkConfigAdd(c.tx, networkID, nodeInfo.ID, netType.String(), conf)
 	if err != nil {
 		return err
 	}
@@ -643,6 +623,7 @@ const (
 	NetworkTypeSriov                       // Network type sriov.
 	NetworkTypeOVN                         // Network type ovn.
 	NetworkTypePhysical                    // Network type physical.
+	NetworkTypeOVNBGP                      // Network type ovn-bgp.
 )
 
 // NetworkNode represents a network node.
@@ -723,7 +704,7 @@ func (c *ClusterTx) networkPopulatePeerInfo(ctx context.Context, tx *ClusterTx, 
 
 	// Populate Status and Type fields by converting from DB values.
 	network.Status = NetworkStateToAPIStatus(networkState)
-	networkFillType(network, networkType)
+	network.Type = networkType.String()
 
 	err = c.getNetworkConfig(ctx, networkID, network)
 	if err != nil {
@@ -758,20 +739,23 @@ func NetworkStateToAPIStatus(state NetworkState) string {
 	}
 }
 
-func networkFillType(network *api.Network, netType NetworkType) {
+// String returns the API name for a stored network type.
+func (netType NetworkType) String() string {
 	switch netType {
 	case NetworkTypeBridge:
-		network.Type = "bridge"
+		return "bridge"
 	case NetworkTypeMacvlan:
-		network.Type = "macvlan"
+		return "macvlan"
 	case NetworkTypeSriov:
-		network.Type = "sriov"
+		return "sriov"
 	case NetworkTypeOVN:
-		network.Type = "ovn"
+		return "ovn"
 	case NetworkTypePhysical:
-		network.Type = "physical"
+		return "physical"
+	case NetworkTypeOVNBGP:
+		return "ovn-bgp"
 	default:
-		network.Type = "" // Unknown
+		return "" // Unknown
 	}
 }
 
@@ -878,7 +862,7 @@ func (c *ClusterTx) CreateNetwork(ctx context.Context, projectName string, name 
 		return -1, err
 	}
 
-	err = networkConfigAdd(c.tx, id, c.nodeID, config)
+	err = networkConfigAdd(c.tx, id, c.nodeID, netType.String(), config)
 	if err != nil {
 		return -1, err
 	}
@@ -888,7 +872,7 @@ func (c *ClusterTx) CreateNetwork(ctx context.Context, projectName string, name 
 
 // UpdateNetwork updates the network with the given name.
 func (c *ClusterTx) UpdateNetwork(ctx context.Context, project string, name, description string, config map[string]string) error {
-	id, _, _, err := c.GetNetworkInAnyState(ctx, project, name)
+	id, network, _, err := c.GetNetworkInAnyState(ctx, project, name)
 	if err != nil {
 		return err
 	}
@@ -903,7 +887,7 @@ func (c *ClusterTx) UpdateNetwork(ctx context.Context, project string, name, des
 		return err
 	}
 
-	err = networkConfigAdd(c.tx, id, c.nodeID, config)
+	err = networkConfigAdd(c.tx, id, c.nodeID, network.Type, config)
 	if err != nil {
 		return err
 	}
@@ -922,7 +906,7 @@ func updateNetworkDescription(tx *sql.Tx, id int64, description string) error {
 	return err
 }
 
-func networkConfigAdd(tx *sql.Tx, networkID, nodeID int64, config map[string]string) error {
+func networkConfigAdd(tx *sql.Tx, networkID, nodeID int64, networkType string, config map[string]string) error {
 	str := "INSERT INTO networks_config (network_id, node_id, key, value) VALUES(?, ?, ?, ?)"
 	stmt, err := tx.Prepare(str)
 	if err != nil {
@@ -931,13 +915,14 @@ func networkConfigAdd(tx *sql.Tx, networkID, nodeID int64, config map[string]str
 
 	defer func() { _ = stmt.Close() }()
 
+	memberKeys := NodeSpecificNetworkConfig(networkType)
 	for k, v := range config {
 		if v == "" {
 			continue
 		}
 
 		var nodeIDValue any
-		if !slices.Contains(NodeSpecificNetworkConfig, k) {
+		if !slices.Contains(memberKeys, k) {
 			nodeIDValue = nil
 		} else {
 			nodeIDValue = nodeID
@@ -989,11 +974,19 @@ func (c *ClusterTx) RenameNetwork(ctx context.Context, project string, oldName s
 	return err
 }
 
-// NodeSpecificNetworkConfig lists all network config keys which are node-specific.
-var NodeSpecificNetworkConfig = []string{
+var defaultNodeSpecificNetworkConfig = []string{
 	"bgp.ipv4.nexthop",
 	"bgp.ipv6.nexthop",
 	"bridge.external_interfaces",
 	"parent",
 	"acceleration.parent",
+}
+
+// NodeSpecificNetworkConfig returns the member-local configuration keys for a driver.
+func NodeSpecificNetworkConfig(networkType string) []string {
+	if networkType == "ovn-bgp" {
+		return []string{"parent", "vlan"}
+	}
+
+	return defaultNodeSpecificNetworkConfig
 }

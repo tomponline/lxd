@@ -920,6 +920,15 @@ func (c *cmdNetworkInfo) run(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  Chassis: %s\n", state.OVN.Chassis)
 	}
 
+	for _, ch := range state.OVNBGP {
+		fmt.Println("\nOVN BGP uplink:")
+		fmt.Printf("  Chassis: %s\n  Gateway candidate: %t\n  Parent: %s\n", ch.ChassisID, ch.Candidate, ch.Parent)
+		fmt.Printf("  Learn interface: %s\n  Learn table: %d\n  Export table: %d\n", ch.LearnInterface, ch.LearnTable, ch.ExportTable)
+		if ch.LastError != "" {
+			fmt.Printf("  Last reconciliation error: %s\n", ch.LastError)
+		}
+	}
+
 	return nil
 }
 

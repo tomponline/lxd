@@ -8,13 +8,35 @@ import (
 
 	"github.com/canonical/lxd/lxd/cluster"
 	"github.com/canonical/lxd/lxd/db"
+	"github.com/canonical/lxd/lxd/locking"
 	"github.com/canonical/lxd/lxd/network"
 	"github.com/canonical/lxd/lxd/state"
 	"github.com/canonical/lxd/shared/api"
 	"github.com/canonical/lxd/shared/logger"
 )
 
-var networkOVNChassis *bool
+var networkOVNChassis chassisRoleState
+
+type chassisRoleState struct {
+	last    *bool
+	pending bool
+}
+
+// update retries incomplete role changes even if a later heartbeat restores the previous role.
+func (c *chassisRoleState) update(desired bool, restart func() error) error {
+	if c.pending || (c.last != nil && *c.last != desired) {
+		c.pending = true
+		err := restart()
+		if err != nil {
+			return err
+		}
+
+		c.pending = false
+	}
+
+	c.last = &desired
+	return nil
+}
 
 func networkAutoAttach(cluster *db.Cluster, devName string) error {
 	var networkName string
@@ -91,15 +113,11 @@ func networkUpdateOVNChassis(s *state.State, heartbeatData *cluster.APIHeartbeat
 		}
 	}
 
-	runChassis := !hasOVNChassis || localOVNChassis
-	if networkOVNChassis != nil && *networkOVNChassis != runChassis {
-		// Detected that the local OVN chassis setup may be incorrect, restarting.
-		err := networkRestartOVN(s)
-		if err != nil {
-			logger.Error("Error restarting OVN networks", logger.Ctx{"err": err})
-		}
+	unlock, err := locking.Lock(s.ShutdownCtx, "network_ovn_chassis_heartbeat")
+	if err != nil {
+		return err
 	}
 
-	networkOVNChassis = &runChassis
-	return nil
+	defer unlock()
+	return networkOVNChassis.update(!hasOVNChassis || localOVNChassis, func() error { return networkRestartOVN(s) })
 }

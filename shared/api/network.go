@@ -213,6 +213,27 @@ type NetworkState struct {
 	//
 	// API extension: network_state_ovn
 	OVN *NetworkStateOVN `json:"ovn" yaml:"ovn"`
+
+	// Local OVN BGP uplink chassis.
+	//
+	// API extension: network_ovn_bgp_uplink
+	OVNBGP []NetworkStateOVNBGPChassis `json:"ovn_bgp,omitempty" yaml:"ovn_bgp,omitempty"`
+}
+
+// NetworkStateOVNBGPChassis describes one host's attachment to an OVN BGP provider.
+//
+// swagger:model
+//
+// API extension: network_ovn_bgp_uplink.
+type NetworkStateOVNBGPChassis struct {
+	ChassisID      string `json:"chassis_id" yaml:"chassis_id"`
+	Candidate      bool   `json:"candidate" yaml:"candidate"`
+	Parent         string `json:"parent" yaml:"parent"`
+	MAC            string `json:"mac" yaml:"mac"`
+	LearnInterface string `json:"learn_interface" yaml:"learn_interface"`
+	LearnTable     uint32 `json:"learn_table" yaml:"learn_table"`
+	ExportTable    uint32 `json:"export_table" yaml:"export_table"`
+	LastError      string `json:"last_error,omitempty" yaml:"last_error,omitempty"`
 }
 
 // NetworkStateAddress represents a network address

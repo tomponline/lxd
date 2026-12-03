@@ -2218,7 +2218,7 @@ func (n *ovn) Rename(newName string) error {
 
 // chassisEnabled checks the cluster config to see if this particular
 // member should act as an OVN chassis.
-func (n *ovn) chassisEnabled(ctx context.Context, tx *db.ClusterTx) (bool, error) {
+func (n *common) chassisEnabled(ctx context.Context, tx *db.ClusterTx) (bool, error) {
 	// Get the member info.
 	memberID := tx.GetNodeID()
 	members, err := tx.GetNodes(ctx)
@@ -2226,27 +2226,27 @@ func (n *ovn) chassisEnabled(ctx context.Context, tx *db.ClusterTx) (bool, error
 		return false, fmt.Errorf("Failed getting cluster members: %w", err)
 	}
 
-	// Determine whether to add ourselves as a chassis.
-	// If no server has the role, enable the chassis, otherwise only
-	// enable if the local server has the role.
-	enableChassis := -1
+	return ovnGatewayCandidate(members, memberID), nil
+}
 
+// ovnGatewayCandidate selects role holders, falling back to all members if no role is assigned.
+func ovnGatewayCandidate(members []db.NodeInfo, memberID int64) bool {
+	anyRole := false
 	for _, member := range members {
 		hasRole := slices.Contains(member.Roles, db.ClusterRoleOVNChassis)
 
 		if hasRole {
 			if member.ID == memberID {
 				// Local node has the OVN chassis role, enable chassis.
-				enableChassis = 1
-				break
+				return true
 			}
 
 			// Some other node has the OVN chassis role, don't enable.
-			enableChassis = 0
+			anyRole = true
 		}
 	}
 
-	return enableChassis != 0, nil
+	return !anyRole
 }
 
 // setupChassis ensures the chassis setup matches the given constraints.

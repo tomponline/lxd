@@ -44,6 +44,39 @@ func TestGetNetworksLocalConfigs(t *testing.T) {
 	}, config)
 }
 
+func TestNetworkMemberVLAN(t *testing.T) {
+	tx, cleanup := db.NewTestClusterTx(t)
+	defer cleanup()
+
+	ctx := context.Background()
+	peer, err := tx.CreateNode("peer", "1.2.3.4:8443")
+	require.NoError(t, err)
+
+	for name, vlan := range map[string]string{"none": "500", "peer": "700"} {
+		err = tx.CreatePendingNetwork(ctx, name, api.ProjectDefaultName, "uplink", db.NetworkTypeOVNBGP, map[string]string{"parent": "br-fabric", "vlan": vlan})
+		require.NoError(t, err)
+	}
+
+	id, err := tx.GetNetworkID(ctx, api.ProjectDefaultName, "uplink")
+	require.NoError(t, err)
+	configs, err := tx.NetworkNodeConfigs(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, "500", configs["none"]["vlan"])
+	assert.Equal(t, "700", configs["peer"]["vlan"])
+
+	_, err = tx.CreateNetwork(ctx, api.ProjectDefaultName, "physical", "", db.NetworkTypePhysical, map[string]string{"parent": "eth0", "vlan": "20"})
+	require.NoError(t, err)
+	local, err := tx.GetNetworksLocalConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"parent": "eth0"}, local["physical"])
+
+	parents, err := tx.GetNetworksNodeParent(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "500", parents[tx.GetNodeID()]["uplink"].VLAN)
+	assert.Equal(t, "700", parents[peer]["uplink"].VLAN)
+	assert.Equal(t, "20", parents[tx.GetNodeID()]["physical"].VLAN)
+}
+
 func TestCreatePendingNetwork(t *testing.T) {
 	tx, cleanup := db.NewTestClusterTx(t)
 	defer cleanup()

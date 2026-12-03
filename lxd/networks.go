@@ -550,7 +550,7 @@ func networksPost(d *Daemon, r *http.Request) response.Response {
 		// A targetNode was specified, let's just define the node's network without actually creating it.
 		// Check that only NodeSpecificNetworkConfig keys are specified.
 		for key := range req.Config {
-			if !slices.Contains(db.NodeSpecificNetworkConfig, key) {
+			if !slices.Contains(db.NodeSpecificNetworkConfig(netType.Type()), key) {
 				return response.BadRequest(fmt.Errorf("Config key %q may not be used as member-specific key", key))
 			}
 		}
@@ -741,7 +741,7 @@ func networkPartiallyCreated(netInfo *api.Network) bool {
 	// If the network has global config keys, then it has previously been created by having its global config
 	// inserted, and this means it is partially created.
 	for key := range netInfo.Config {
-		if !slices.Contains(db.NodeSpecificNetworkConfig, key) {
+		if !slices.Contains(db.NodeSpecificNetworkConfig(netInfo.Type), key) {
 			return true
 		}
 	}
@@ -755,7 +755,7 @@ func networkPartiallyCreated(netInfo *api.Network) bool {
 func networksPostCluster(ctx context.Context, s *state.State, projectName string, netInfo *api.Network, req api.NetworksPost, clientType request.ClientType, netType network.Type) error {
 	// Check that no node-specific config key has been supplied in request.
 	for key := range req.Config {
-		if slices.Contains(db.NodeSpecificNetworkConfig, key) {
+		if slices.Contains(db.NodeSpecificNetworkConfig(netType.Type()), key) {
 			return fmt.Errorf("Config key %q is cluster member specific", key)
 		}
 	}
@@ -843,7 +843,7 @@ func networksPostCluster(ctx context.Context, s *state.State, projectName string
 	logger.Debug("Created network on local cluster member", logger.Ctx{"project": projectName, "network": req.Name, "config": netConfig})
 
 	// Remove this node's node specific config keys.
-	for _, key := range db.NodeSpecificNetworkConfig {
+	for _, key := range db.NodeSpecificNetworkConfig(n.Type()) {
 		delete(netConfig, key)
 	}
 
@@ -1105,7 +1105,7 @@ func doNetworkGet(s *state.State, r *http.Request, allNodes bool, requestProject
 
 		// If no member is specified, we omit the node-specific fields.
 		if allNodes {
-			for _, key := range db.NodeSpecificNetworkConfig {
+			for _, key := range db.NodeSpecificNetworkConfig(n.Type()) {
 				delete(apiNet.Config, key)
 			}
 		}
@@ -1558,7 +1558,7 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 	// the e-tag can be generated correctly. This is because the GET request used to populate the request
 	// will also remove node-specific keys when no target is specified.
 	if targetNode == "" && s.ServerClustered {
-		for _, key := range db.NodeSpecificNetworkConfig {
+		for _, key := range db.NodeSpecificNetworkConfig(n.Type()) {
 			delete(etagConfig, key)
 		}
 	}
@@ -1588,7 +1588,7 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 		if targetNode == "" {
 			// If no target is specified, then ensure only non-node-specific config keys are changed.
 			for k := range req.Config {
-				if slices.Contains(db.NodeSpecificNetworkConfig, k) {
+				if slices.Contains(db.NodeSpecificNetworkConfig(n.Type()), k) {
 					return response.BadRequest(fmt.Errorf("Config key %q is cluster member specific", k))
 				}
 			}
@@ -1597,7 +1597,7 @@ func networkPut(d *Daemon, r *http.Request) response.Response {
 
 			// If a target is specified, then ensure only node-specific config keys are changed.
 			for k, v := range req.Config {
-				if !slices.Contains(db.NodeSpecificNetworkConfig, k) && curConfig[k] != v {
+				if !slices.Contains(db.NodeSpecificNetworkConfig(n.Type()), k) && curConfig[k] != v {
 					return response.BadRequest(fmt.Errorf("Config key %q may not be used as member-specific key", k))
 				}
 			}
@@ -1706,7 +1706,7 @@ func doNetworkUpdate(n network.Network, req api.NetworkPut, targetNode string, c
 		// node-specific network config with the submitted config to allow validation.
 		// This allows removal of non-node specific keys when they are absent from request config.
 		for k, v := range n.Config() {
-			if slices.Contains(db.NodeSpecificNetworkConfig, k) {
+			if slices.Contains(db.NodeSpecificNetworkConfig(n.Type()), k) {
 				req.Config[k] = v
 			}
 		}
@@ -2154,7 +2154,7 @@ func networkRestartOVN(s *state.State) error {
 			}
 
 			// Skip non-OVN networks.
-			if n.DBType() != db.NetworkTypeOVN {
+			if n.DBType() != db.NetworkTypeOVN && n.DBType() != db.NetworkTypeOVNBGP {
 				continue
 			}
 

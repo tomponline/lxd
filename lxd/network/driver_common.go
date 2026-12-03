@@ -528,7 +528,7 @@ func (n *common) update(applyNetwork api.NetworkPut, targetNode string, clientTy
 			sendNetwork.Config = make(map[string]string)
 			for k, v := range applyNetwork.Config {
 				// Don't forward node specific keys (these will be merged in on recipient node).
-				if slices.Contains(db.NodeSpecificNetworkConfig, k) {
+				if slices.Contains(db.NodeSpecificNetworkConfig(n.Type()), k) {
 					continue
 				}
 

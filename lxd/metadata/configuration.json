@@ -4613,6 +4613,104 @@
 				]
 			}
 		},
+		"network-ovn-bgp": {
+			"network-conf": {
+				"keys": [
+					{
+						"dns.nameservers": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Comma-separated DNS server addresses for tenant networks",
+							"type": "string"
+						}
+					},
+					{
+						"ipv4.ovn.ranges": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "IPv4 ranges reserved for tenant gateways",
+							"type": "string"
+						}
+					},
+					{
+						"ipv4.routes": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "IPv4 prefixes authorized for public allocations",
+							"type": "string"
+						}
+					},
+					{
+						"ipv6.ovn.ranges": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "IPv6 ranges reserved for tenant gateways",
+							"type": "string"
+						}
+					},
+					{
+						"ipv6.routes": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "IPv6 prefixes authorized for public allocations",
+							"type": "string"
+						}
+					},
+					{
+						"mtu": {
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Uplink MTU",
+							"type": "integer"
+						}
+					},
+					{
+						"parent": {
+							"longdesc": "",
+							"required": "yes",
+							"scope": "local",
+							"shortdesc": "Existing OVS bridge connected to the fabric",
+							"type": "string"
+						}
+					},
+					{
+						"provider": {
+							"longdesc": "",
+							"required": "yes",
+							"scope": "global",
+							"shortdesc": "Immutable provider name used for the BIRD interfaces and VRFs",
+							"type": "string"
+						}
+					},
+					{
+						"vlan": {
+							"longdesc": "",
+							"scope": "local",
+							"shortdesc": "Fabric VLAN ID on the parent bridge",
+							"type": "integer"
+						}
+					},
+					{
+						"vrf.export.table": {
+							"defaultdesc": "`200`",
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Kernel routing table for OVN advertisements",
+							"type": "integer"
+						}
+					},
+					{
+						"vrf.learn.table": {
+							"defaultdesc": "`100`",
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Kernel routing table for routes learned from the fabric",
+							"type": "integer"
+						}
+					}
+				]
+			}
+		},
 		"network-peering": {
 			"peering-properties": {
 				"keys": [

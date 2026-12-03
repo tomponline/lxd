@@ -5200,6 +5200,15 @@ definitions:
                 x-go-name: Mtu
             ovn:
                 $ref: '#/definitions/NetworkStateOVN'
+            ovn_bgp:
+                description: |-
+                    Local OVN BGP uplink chassis.
+
+                    API extension: network_ovn_bgp_uplink
+                items:
+                    $ref: '#/definitions/NetworkStateOVNBGPChassis'
+                type: array
+                x-go-name: OVNBGP
             state:
                 description: Link state
                 example: up
@@ -5363,6 +5372,37 @@ definitions:
                 description: OVN network chassis name
                 type: string
                 x-go-name: Chassis
+        type: object
+        x-go-package: github.com/canonical/lxd/shared/api
+    NetworkStateOVNBGPChassis:
+        properties:
+            candidate:
+                type: boolean
+                x-go-name: Candidate
+            chassis_id:
+                type: string
+                x-go-name: ChassisID
+            export_table:
+                format: uint32
+                type: integer
+                x-go-name: ExportTable
+            last_error:
+                type: string
+                x-go-name: LastError
+            learn_interface:
+                type: string
+                x-go-name: LearnInterface
+            learn_table:
+                format: uint32
+                type: integer
+                x-go-name: LearnTable
+            mac:
+                type: string
+                x-go-name: MAC
+            parent:
+                type: string
+                x-go-name: Parent
+        title: NetworkStateOVNBGPChassis describes one host's attachment to an OVN BGP provider.
         type: object
         x-go-package: github.com/canonical/lxd/shared/api
     NetworkStateVLAN:

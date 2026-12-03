@@ -1005,7 +1005,7 @@ func clusterInitMember(d lxd.InstanceServer, client lxd.InstanceServer, memberCo
 						continue
 					}
 
-					if !slices.Contains(db.NodeSpecificNetworkConfig, config.Key) {
+					if !slices.Contains(db.NodeSpecificNetworkConfig(network.Type), config.Key) {
 						logger.Warnf("Ignoring config key %q for network %q in project %q", config.Key, config.Name, p.Name)
 						continue
 					}
@@ -1555,7 +1555,7 @@ func clusterCheckNetworksMatch(ctx context.Context, cluster *db.Cluster, reqNetw
 					}
 
 					// Exclude the keys which are node-specific.
-					exclude := db.NodeSpecificNetworkConfig
+					exclude := db.NodeSpecificNetworkConfig(network.Type)
 					err = util.CompareConfigs(network.Config, reqNetwork.Config, exclude)
 					if err != nil {
 						return fmt.Errorf("Mismatching config for network %q in project %q: %w", network.Name, networkProjectName, err)

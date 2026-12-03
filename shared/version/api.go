@@ -525,6 +525,7 @@ var APIExtensions = []string{
 	"cluster_constituents",
 	"network_forward_instance_nat",
 	"cluster_failure_domains",
+	"network_ovn_bgp_uplink",
 }
 
 func init() {

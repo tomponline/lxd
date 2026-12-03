@@ -4139,6 +4139,89 @@ If the uplink network has no `ipv6.ovn.ranges`, LXD derives the address from the
 ```
 
 <!-- config group network-ovn-network-conf end -->
+<!-- config group network-ovn-bgp-network-conf start -->
+```{config:option} dns.nameservers network-ovn-bgp-network-conf
+:scope: "global"
+:shortdesc: "Comma-separated DNS server addresses for tenant networks"
+:type: "string"
+
+```
+
+```{config:option} ipv4.ovn.ranges network-ovn-bgp-network-conf
+:scope: "global"
+:shortdesc: "IPv4 ranges reserved for tenant gateways"
+:type: "string"
+
+```
+
+```{config:option} ipv4.routes network-ovn-bgp-network-conf
+:scope: "global"
+:shortdesc: "IPv4 prefixes authorized for public allocations"
+:type: "string"
+
+```
+
+```{config:option} ipv6.ovn.ranges network-ovn-bgp-network-conf
+:scope: "global"
+:shortdesc: "IPv6 ranges reserved for tenant gateways"
+:type: "string"
+
+```
+
+```{config:option} ipv6.routes network-ovn-bgp-network-conf
+:scope: "global"
+:shortdesc: "IPv6 prefixes authorized for public allocations"
+:type: "string"
+
+```
+
+```{config:option} mtu network-ovn-bgp-network-conf
+:scope: "global"
+:shortdesc: "Uplink MTU"
+:type: "integer"
+
+```
+
+```{config:option} parent network-ovn-bgp-network-conf
+:required: "yes"
+:scope: "local"
+:shortdesc: "Existing OVS bridge connected to the fabric"
+:type: "string"
+
+```
+
+```{config:option} provider network-ovn-bgp-network-conf
+:required: "yes"
+:scope: "global"
+:shortdesc: "Immutable provider name used for the BIRD interfaces and VRFs"
+:type: "string"
+
+```
+
+```{config:option} vlan network-ovn-bgp-network-conf
+:scope: "local"
+:shortdesc: "Fabric VLAN ID on the parent bridge"
+:type: "integer"
+
+```
+
+```{config:option} vrf.export.table network-ovn-bgp-network-conf
+:defaultdesc: "`200`"
+:scope: "global"
+:shortdesc: "Kernel routing table for OVN advertisements"
+:type: "integer"
+
+```
+
+```{config:option} vrf.learn.table network-ovn-bgp-network-conf
+:defaultdesc: "`100`"
+:scope: "global"
+:shortdesc: "Kernel routing table for routes learned from the fabric"
+:type: "integer"
+
+```
+
+<!-- config group network-ovn-bgp-network-conf end -->
 <!-- config group network-peering-peering-properties start -->
 ```{config:option} config network-peering-peering-properties
 :required: "no"

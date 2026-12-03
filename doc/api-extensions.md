@@ -3970,3 +3970,8 @@ Adds failure-domain-aware instance placement:
 * A `Z` (failure domain) column for `lxc list`.
 
 Adds `GET /1.0/cluster/failure-domains`, returning the sorted list of failure domain names that a cluster member has or had assigned. This is a read-only view of the same registry `lxc cluster failure-domain set` already writes to — it grows as new domain names are assigned to members, and is never pruned when a member is later unassigned or removed. The `default` pseudo-domain (used by members with no failure domain assigned) is not included, because no member can be assigned to it.
+
+(extension-network-ovn-bgp-uplink)=
+## `network_ovn_bgp_uplink`
+
+Adds the `ovn-bgp` managed network type in the default project. It creates a provider fabric exit on each gateway candidate and a shared OVN transit router. The network state endpoint reports each member's local chassis, gateway eligibility, learn interface, routing tables and last reconciliation error.

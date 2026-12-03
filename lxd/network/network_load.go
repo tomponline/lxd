@@ -15,6 +15,7 @@ var drivers = map[string]func() Network{
 	"macvlan":  func() Network { return &macvlan{} },
 	"sriov":    func() Network { return &sriov{} },
 	"ovn":      func() Network { return &ovn{} },
+	"ovn-bgp":  func() Network { return &ovnBGP{} },
 	"physical": func() Network { return &physical{} },
 }
 
