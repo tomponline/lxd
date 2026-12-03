@@ -119,6 +119,8 @@ jobs:
           - network-bridge-firewall
           - network-ovn ovn:deb
           - network-ovn ovn:latest/edge
+          - network-ovn-bgp
+          - network-ovn-bgp-cluster
           - network-routed
           - qemu-external-vm
           - snapd

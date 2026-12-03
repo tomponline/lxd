@@ -1,0 +1,162 @@
+#!/bin/bash
+# shellcheck disable=SC1091
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../local-snap.sh" || return 1
+set -euo pipefail
+
+install_ovn
+install_lxd
+# Sideloaded test snaps do not receive the store's automatic content connections.
+for plug in ovn-certificates ovn-chassis ovn-env; do
+    snap connect "lxd:${plug}" "microovn:${plug}"
+done
+configure_ovn
+snap restart lxd
+lxd waitready --timeout=90
+snap list lxd microovn
+
+ovs() { microovn.ovs-vsctl --timeout=10 "$@"; }
+nb() { microovn.ovn-nbctl --timeout=10 "$@"; }
+parent=br-test-fabric
+ovs add-br "${parent}"
+
+echo '==> Create two empty providers on different VLANs'
+lxc network create bgpa --type=ovn-bgp provider=prova parent="${parent}" vlan=501 vrf.learn.table=1501 vrf.export.table=201
+lxc network create bgpb --type=ovn-bgp provider=provb parent="${parent}" vlan=502 vrf.learn.table=1502 vrf.export.table=202 mtu=1400
+for link in bgp-provb bgp-provb-b; do
+    test "$(cat "/sys/class/net/${link}/mtu")" = 1400
+done
+lxc network set bgpb mtu=1450
+for link in bgp-provb bgp-provb-b; do
+    test "$(cat "/sys/class/net/${link}/mtu")" = 1450
+done
+lxc network unset bgpb mtu
+for link in bgp-provb bgp-provb-b; do
+    test "$(cat "/sys/class/net/${link}/mtu")" = 1500
+done
+uuid_a=$(nb get Logical_Router lr-prova-transit _uuid)
+uuid_b=$(nb get Logical_Router lr-provb-transit _uuid)
+test "${uuid_a}" != "${uuid_b}"
+test "$(cat /proc/sys/net/ipv6/conf/bgp-prova/accept_ra)" = 0
+test -n "$(cat /sys/class/net/bgp-prova/ifalias)"
+test -z "$(ip -4 route show table 201)"
+test -z "$(ip -6 route show table 201 default)"
+
+echo '==> Learn both defaults through the API-created fabric port with no tenants'
+# Keep the deployment-side BIRD fixture separate from MicroOVN's service and config.
+bird=/snap/microovn/current/usr/sbin/bird
+birdc=/snap/microovn/current/usr/sbin/birdc
+bgp_dir=$(mktemp -d /run/test-ovn-bgp.XXXXXX)
+ip netns add bgp-tor
+ip link add bgp-tor-br type veth peer name tor0 netns bgp-tor
+ovs add-port "${parent}" bgp-tor-br tag=501
+ip link set bgp-tor-br up
+ip -n bgp-tor link set lo up
+ip -n bgp-tor link set tor0 up
+cat > "${bgp_dir}/tor.conf" <<'EOF'
+router id 192.0.2.1;
+protocol device {}
+protocol static v4 { ipv4; route 0.0.0.0/0 blackhole; }
+protocol static v6 { ipv6; route ::/0 blackhole; }
+protocol radv tor_discovery { interface "tor0" { min ra interval 3; max ra interval 4; default lifetime 12; }; }
+protocol bgp tor_peer {
+  local as 64513; neighbor range fe80::/10 as 64512; interface "tor0"; passive on;
+  ipv4 { extended next hop on; import none; export where net.len = 0; };
+  ipv6 { import none; export where net.len = 0; };
+}
+EOF
+cat > "${bgp_dir}/host.conf" <<'EOF'
+router id 192.0.2.2;
+protocol device {}
+neighbor table peers;
+protocol radv host_discovery {
+  vrf "bgp-prova-l"; neighbors { table peers; };
+  interface "bgp-prova" { router discovery yes; default lifetime 0; };
+}
+protocol kernel learn4 { vrf "bgp-prova-l"; kernel table 1501; ipv4 { import none; export where net.len = 0; }; }
+protocol kernel learn6 { vrf "bgp-prova-l"; kernel table 1501; ipv6 { import none; export where net.len = 0; }; }
+protocol bgp uplink {
+  vrf "bgp-prova-l"; local as 64512; neighbor range fe80::/10 as 64513; interface "bgp-prova";
+  direct; neighbors { table peers; export all; }; connect retry time 2;
+  ipv4 { extended next hop on; import where net.len = 0; export none; };
+  ipv6 { import where net.len = 0; export none; };
+}
+EOF
+"${bird}" -p -c "${bgp_dir}/host.conf"
+ip netns exec bgp-tor "${bird}" -c "${bgp_dir}/tor.conf" -s "${bgp_dir}/tor.sock" -P "${bgp_dir}/tor.pid"
+"${bird}" -c "${bgp_dir}/host.conf" -s "${bgp_dir}/host.sock" -P "${bgp_dir}/host.pid"
+
+sb() { microovn.ovn-sbctl --timeout=10 "$@"; }
+fabric=$(nb --bare --columns=name find Logical_Router_Port | awk '/^lrp-fabric-prova-/')
+port_binding=$(sb get Port_Binding "${fabric}" _uuid)
+wait_defaults() {
+    local want=$1 learned
+    for _ in $(seq 60); do
+        learned=$(sb --bare --columns=ip_prefix find Learned_Route "logical_port=${port_binding}" | sed '/^$/d' | sort)
+        if [ "${learned}" = "${want}" ]; then return 0; fi
+        sleep 1
+    done
+    "${birdc}" -s "${bgp_dir}/host.sock" show protocols
+    sb list Learned_Route
+    return 1
+}
+defaults=$(printf '%s\n' '0.0.0.0/0' '::/0' | sort)
+wait_defaults "${defaults}"
+for family in 4 6; do
+    ip -"${family}" route show table 1501 default | grep -wF bird
+    test -z "$(ip -"${family}" route show table 1502 default)"
+done
+test -z "$(sb --bare --columns=_uuid list Advertised_Route)"
+
+echo '==> Drop stale fabric ingress at transit even though a default route exists'
+nb --wait=hv sync
+exit_port=$(nb --bare --columns=name find Logical_Router_Port | awk '/^lrp-exit-prova-/')
+exit_mac=$(nb --bare --columns=mac find Logical_Router_Port "name=${exit_port}")
+for packet in 'ip4.src == 192.0.2.1 && ip4.dst == 198.51.100.42 && ip.ttl == 64' 'ip6.src == 2001:db8::1 && ip6.dst == 2001:db8:1::42 && ip.ttl == 64'; do
+    trace=$(timeout 15 microovn.ovn-trace --detailed lr-prova-transit "inport == \"${exit_port}\" && eth.src == 02:00:00:00:00:01 && eth.dst == ${exit_mac} && ${packet}")
+    if ! grep -A1 -E 'lr_in_policy.*priority 120' <<<"${trace}" | grep -wF 'drop;'; then
+        echo "${trace}" >&2
+        exit 1
+    fi
+done
+
+echo '==> Preserve the topology on restart'
+snap restart lxd
+lxd waitready --timeout=90
+test "$(lxc network get bgpa parent)" = "${parent}"
+lxc query /1.0/networks/bgpa | jq -e '.status == "Created"'
+lxc query /1.0/networks/bgpb | jq -e '.status == "Created"'
+test "$(nb get Logical_Router lr-prova-transit _uuid)" = "${uuid_a}"
+test "$(nb get Logical_Router lr-provb-transit _uuid)" = "${uuid_b}"
+wait_defaults "${defaults}"
+
+echo '==> Reject a duplicate provider without disturbing its original mappings'
+if lxc network create bgpbad --type=ovn-bgp provider=prova parent="${parent}" vlan=503 vrf.learn.table=1503 vrf.export.table=203; then
+    echo 'Unexpectedly created a duplicate provider'
+    exit 1
+fi
+test "$(nb get Logical_Router lr-prova-transit _uuid)" = "${uuid_a}"
+
+echo '==> Remove owned links and mappings, retaining the other provider and both VRFs'
+"${birdc}" -s "${bgp_dir}/tor.sock" down
+wait_defaults ''
+"${birdc}" -s "${bgp_dir}/host.sock" down
+ovs del-port "${parent}" bgp-tor-br
+ip netns delete bgp-tor
+rm -r "${bgp_dir}"
+lxc network delete bgpa
+test -z "$(nb --if-exists get Logical_Router lr-prova-transit _uuid)"
+test ! -e /sys/class/net/bgp-prova
+test ! -e /sys/class/net/bgp-prova-t
+test -e /sys/class/net/bgp-prova-l
+test -e /sys/class/net/bgp-prova-e
+test "$(nb get Logical_Router lr-provb-transit _uuid)" = "${uuid_b}"
+test "$(ovs get Open_vSwitch . external_ids:dynamic-routing-port-mapping)" = '"bgp-provb=bgp-provb"'
+lxc network delete bgpb
+ovs del-br "${parent}"
+for provider in prova provb; do
+    ip link delete "bgp-${provider}-l"
+    ip link delete "bgp-${provider}-e"
+done
+
+# shellcheck disable=SC2034
+FAIL=0

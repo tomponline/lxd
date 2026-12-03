@@ -1,0 +1,127 @@
+#!/bin/bash
+# shellcheck disable=SC1091
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../local-snap.sh" || return 1
+set -euo pipefail
+
+install_lxd
+pool=bgp-test-pool
+bridge=bgp-test-mgmt
+lxc storage create "${pool}" dir
+lxc network create "${bridge}" ipv4.address=auto ipv4.nat=true ipv6.address=none
+
+guest() { timeout 180 lxc exec -T -n "$@"; }
+nb() { guest bgp-m1 -- microovn.ovn-nbctl --timeout=10 "$@"; }
+cms() { guest bgp-m1 -- lxc "$@"; }
+exits() { nb lr-list | awk '/\(lr-prova-[0-9a-f]+\)$/ {n++} END {print n+0}'; }
+wait_exits() {
+    local count
+    for _ in $(seq 60); do
+        count=$(exits)
+        if [ "${count}" = "$1" ]; then return 0; fi
+        sleep 1
+    done
+    nb lr-list
+    return 1
+}
+
+for name in bgp-m1 bgp-m2; do
+    lxc launch "${TEST_IMG:-ubuntu-minimal-daily:24.04}" "${name}" --vm -s "${pool}" -n "${bridge}" -c limits.memory=1792MiB -c limits.cpu=2
+    waitInstanceBooted "${name}"
+    # Minimal Ubuntu guests may package VRF separately from the running kernel.
+    # shellcheck disable=SC2016 # Resolve the kernel version inside the guest.
+    timeout 900 lxc exec -T -n "${name}" -- sh -ec '
+        if ! modprobe -n vrf >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+        fi
+        modprobe vrf
+    '
+    # The local snap runner supplies its build inside the outer try snap.
+    if snap list lxd | awk 'NR==2 && $3 ~ /^x/ {found=1} END {exit !found}'; then
+        export LXD_SIDELOAD_PATH=/snap/lxd/current/sbin/lxd LXC_SIDELOAD_PATH=/snap/lxd/current/bin/lxc
+    fi
+    installLXDSnapInstance "${name}" "${LXD_SNAP_CHANNEL}"
+    guest "${name}" -- snap install microovn --channel=latest/edge
+    for plug in ovn-certificates ovn-chassis ovn-env; do
+        guest "${name}" -- snap connect "lxd:${plug}" "microovn:${plug}"
+    done
+    guest "${name}" -- snap list lxd microovn
+done
+
+guest bgp-m1 -- microovn cluster bootstrap
+guest bgp-m2 -- microovn cluster join "$(guest bgp-m1 -- microovn cluster add bgp-m2)"
+for name in bgp-m1 bgp-m2; do
+    guest "${name}" -- snap restart lxd
+    guest "${name}" -- lxd waitready --timeout=90
+    guest "${name}" -- microovn.ovs-vsctl add-br br-fabric
+done
+
+addr1=$(lxc list '^bgp-m1$' -c4 -f csv | awk '{print $1}')
+addr2=$(lxc list '^bgp-m2$' -c4 -f csv | awk '{print $1}')
+cms config set core.https_address="${addr1}:8443"
+cms cluster enable bgp-m1
+token=$(cms cluster add bgp-m2 --quiet)
+cat <<EOF | lxc file push - bgp-m2/run/bgp-cluster-join.yaml --mode=0600
+cluster:
+  enabled: true
+  server_name: bgp-m2
+  server_address: ${addr2}:8443
+  cluster_address: ${addr1}:8443
+  cluster_token: ${token}
+  cluster_certificate: |
+$(guest bgp-m1 -- cat /var/snap/lxd/common/lxd/cluster.crt | sed 's/^/    /')
+EOF
+guest bgp-m2 -- sh -ec 'lxd init --preseed </run/bgp-cluster-join.yaml; rm /run/bgp-cluster-join.yaml'
+
+cms network create ext --type=ovn-bgp parent=br-fabric vlan=501 --target=bgp-m1
+cms network create ext --type=ovn-bgp parent=br-fabric vlan=502 --target=bgp-m2
+cms network create ext --type=ovn-bgp provider=prova
+wait_exits 2
+nb get Logical_Router lr-prova-transit external_ids:lxd-provider-members | jq -e 'fromjson | [.[]] | sort == ["bgp-m1", "bgp-m2"]'
+test "$(cms network get ext vlan --target=bgp-m1)" = 501
+test "$(cms network get ext vlan --target=bgp-m2)" = 502
+for name in bgp-m1 bgp-m2; do
+    cms query "/1.0/networks/ext/state?target=${name}" | jq -e --arg id "${name}" '.ovn_bgp[0] | .candidate and .chassis_id == $id and .parent == "br-fabric" and .learn_interface == "bgp-prova" and .learn_table == 100 and .export_table == 200 and (.last_error == null)'
+done
+tr=$(nb get Logical_Router lr-prova-transit _uuid)
+routes=$(nb lr-route-list lr-prova-transit)
+route_ids=$(nb get Logical_Router lr-prova-transit static_routes)
+test "$(grep -cF '/0 ' <<<"${routes}")" = 2
+
+# The initial preferred link belongs to the lowest member ID. Reassign its role:
+# both defaults must now use m2 while the transit router retains its identity.
+cms cluster role add bgp-m2 ovn-chassis
+wait_exits 1
+test "$(nb get Logical_Router lr-prova-transit _uuid)" = "${tr}"
+survivor=$(nb lr-route-list lr-prova-transit)
+test "$(nb get Logical_Router lr-prova-transit static_routes)" = "${route_ids}"
+test "${survivor}" != "${routes}"
+test "$(grep -cF '/0 ' <<<"${survivor}")" = 2
+guest bgp-m1 -- test ! -e /sys/class/net/bgp-prova
+cms query '/1.0/networks/ext/state?target=bgp-m1' | jq -e '.ovn_bgp[0] | .candidate == false and .learn_interface == ""'
+guest bgp-m2 -- test -e /sys/class/net/bgp-prova
+
+# A global MTU edit applies to the surviving gateway and to the next attachment on m1.
+cms network set ext mtu=1450
+guest bgp-m2 -- grep -x 1450 /sys/class/net/bgp-prova/mtu
+
+cms cluster role remove bgp-m2 ovn-chassis
+wait_exits 2
+for name in bgp-m1 bgp-m2; do
+    guest "${name}" -- grep -x 1450 /sys/class/net/bgp-prova-b/mtu
+done
+cms network unset ext mtu
+test "$(nb lr-route-list lr-prova-transit)" = "${routes}"
+test "$(nb get Logical_Router lr-prova-transit static_routes)" = "${route_ids}"
+cms network delete ext
+test -z "$(nb --if-exists get Logical_Router lr-prova-transit _uuid)"
+for name in bgp-m1 bgp-m2; do
+    guest "${name}" -- test ! -e /sys/class/net/bgp-prova
+    lxc delete -f "${name}"
+done
+lxc network delete "${bridge}"
+lxc storage delete "${pool}"
+
+# shellcheck disable=SC2034
+FAIL=0
