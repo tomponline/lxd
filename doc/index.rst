@@ -153,6 +153,7 @@ LXD (|lxd-listen-anchor-open|\ ``[lɛks'di:]``\ |lxd-listen-anchor-close|) is a 
          :doc:`Configure forwards <howto/network_forwards>`
          :doc:`Configure network zones <howto/network_zones>`
          :doc:`Set up OVN <howto/network_ovn_setup>`
+         :doc:`Set up an OVN BGP uplink <howto/network_ovn_bgp_setup>`
          :doc:`Configure load balancers <howto/network_load_balancers>`
          :doc:`Configure peer routing <howto/network_ovn_peers>`
 

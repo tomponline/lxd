@@ -51,6 +51,7 @@ These features are available for OVN networks only.
 :titlesonly:
 
 Set up OVN </howto/network_ovn_setup>
+Set up an OVN BGP uplink </howto/network_ovn_bgp_setup>
 Configure load balancers </howto/network_load_balancers>
 Configure peer routing </howto/network_ovn_peers>
 ```

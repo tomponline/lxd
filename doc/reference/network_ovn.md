@@ -14,7 +14,7 @@ See [`www.ovn.org`](https://www.ovn.org/) for more information.
 The `ovn` network type allows to create logical networks using the OVN {abbr}`SDN (software-defined networking)`.
 This kind of network can be useful for labs and multi-tenant environments where the same logical subnets are used in multiple discrete networks.
 
-A LXD OVN network can be connected to an existing managed {ref}`network-bridge` or {ref}`network-physical` to gain access to the wider network.
+A LXD OVN network can reach the wider network through a managed {ref}`network-bridge`, {ref}`network-physical`, or {ref}`network-ovn-bgp` uplink.
 By default, all connections from the OVN logical networks are NATed to an IP allocated from the uplink network.
 
 See {ref}`network-ovn-setup` for basic instructions for setting up an OVN network.
@@ -28,7 +28,7 @@ See {ref}`network-ovn-setup` for basic instructions for setting up an OVN networ
 (network-ovn-architecture)=
 ## OVN networking architecture
 
-The following figure shows the OVN network traffic flow in a LXD cluster:
+The following figure shows the OVN network traffic flow in a LXD cluster with a bridge or physical uplink. For the routed alternative, see {ref}`network-ovn-bgp`.
 
 ```{figure} /images/ovn_networking_1.svg
 :width: 100%
@@ -40,7 +40,7 @@ The OVN network connects the different cluster members.
 Network traffic between the cluster members passes through the NIC for inter-cluster traffic (`eth1` in the figure) and is transmitted through an OVN tunnel.
 This traffic between cluster members is referred to as *OVN east/west traffic*.
 
-For outside connectivity, the OVN network requires an uplink network (a {ref}`network-bridge` or a {ref}`network-physical`).
+For outside connectivity, the OVN network in the figure uses a bridge or physical uplink.
 The OVN network uses a virtual router to connect to the uplink network through the NIC for uplink traffic (`eth0` in the figure).
 The virtual router is active on only one of the cluster members, and can move to a different member at any time.
 Independent of where the router resides, the OVN network is available on all cluster members.

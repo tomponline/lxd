@@ -1,7 +1,7 @@
 ---
 myst:
   html_meta:
-    description: Reference information for LXD network types, covering fully controlled networks (bridge, OVN) and external networks (macvlan, physical, SR-IOV).
+    description: Reference information for LXD network types, including bridge and OVN networks, host-backed OVN BGP uplinks, and external networks.
 ---
 
 (ref-networks)=
@@ -22,6 +22,14 @@ LXD supports the following network types:
 
 network_bridge
 network_ovn
+```
+
+## Routed uplinks for OVN
+
+```{toctree}
+:titlesonly:
+
+network_ovn_bgp
 ```
 
 ## External networks

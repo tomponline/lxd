@@ -11,6 +11,7 @@ The MicroCloud setup process sets up an OVN network. Thus, you do not need to fo
 ````
 
 See the following sections for how to set up a basic OVN network, either as a standalone network or to host a small LXD cluster.
+If your gateway members peer with the fabric using BGP, see {ref}`network-ovn-bgp-setup` after configuring OVN.
 
 ## Set up a standalone OVN network
 

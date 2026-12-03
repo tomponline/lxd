@@ -81,7 +81,7 @@ LXD can only set up some of the types as managed networks.
   In LXD context, the `ovn` network type creates a logical network.
   To set it up, you must install and configure the OVN tools.
   In addition, you must create an uplink network that provides the network connection for OVN.
-  As the uplink network, you should use one of the external network types or a managed LXD bridge.
+  Use a physical network or a managed LXD bridge as the uplink, or use a {ref}`network-ovn-bgp` uplink when the host gateways exchange routes with the fabric.
 
   A regular OVN network forward directs inbound traffic to an instance but does not use the forward's listen address for new outbound connections.
   An {ref}`instance-targeted forward <network-forward-create-nat>` also translates the source IP of new outbound connections from the target NIC to the forward's listen address.

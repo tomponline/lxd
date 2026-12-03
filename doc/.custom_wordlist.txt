@@ -27,6 +27,7 @@ benchmarking
 BGP
 BitLocker
 bitmask
+blackhole
 BLK
 bool
 bootable
@@ -424,6 +425,7 @@ VolumeSnapshotContent
 VPD
 VPN
 VRAM
+VRFs
 Vsock
 vSwitch
 vTree
