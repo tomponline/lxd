@@ -797,6 +797,9 @@ func (n *ovn) Validate(config map[string]string) error {
 
 		// If NAT disabled, record the external subnets that are being requested.
 		if shared.IsFalseOrEmpty(config[keyPrefix+".nat"]) {
+			if uplink.Type == "ovn-bgp" {
+				return fmt.Errorf("Publishing a non-NAT %s subnet on an OVN BGP uplink is not supported", keyPrefix)
+			}
 			// Add to list to check for conflicts.
 			externalSubnets = append(externalSubnets, ipNet)
 		}
@@ -807,7 +810,7 @@ func (n *ovn) Validate(config map[string]string) error {
 	for _, keyPrefix := range []string{"ipv4", "ipv6"} {
 		snatAddressKey := keyPrefix + ".nat.address"
 		if config[snatAddressKey] != "" {
-			if uplink.Config["ovn.ingress_mode"] != "routed" {
+			if uplink.Type != "ovn-bgp" && uplink.Config["ovn.ingress_mode"] != "routed" {
 				return fmt.Errorf(`Cannot specify %q when uplink ovn.ingress_mode is not "routed"`, snatAddressKey)
 			}
 
@@ -1541,18 +1544,28 @@ func (n *ovn) setup(update bool) error {
 		})
 	}
 
-	if len(extRouterIPs) > 0 {
-		err = client.LogicalSwitchAdd(n.getExtSwitchName(), update)
-		if err != nil {
-			return fmt.Errorf("Failed adding external switch: %w", err)
-		}
+	extSwitch := n.getExtSwitchName()
+	extMAC := routerMAC
+	if uplinkNet.transit != nil {
+		extSwitch = uplinkNet.transit.TenantSwitch()
+		extMAC = uplinkNet.dgpMAC
+		extRouterIPs = []*net.IPNet{{IP: uplinkNet.dgpAddress, Mask: net.CIDRMask(64, 128)}}
+	}
 
-		if !update {
-			revert.Add(func() { _ = client.LogicalSwitchDelete(n.getExtSwitchName()) })
+	if len(extRouterIPs) > 0 {
+		if uplinkNet.transit == nil {
+			err = client.LogicalSwitchAdd(n.getExtSwitchName(), update)
+			if err != nil {
+				return fmt.Errorf("Failed adding external switch: %w", err)
+			}
+
+			if !update {
+				revert.Add(func() { _ = client.LogicalSwitchDelete(n.getExtSwitchName()) })
+			}
 		}
 
 		// Create external router port.
-		err = client.LogicalRouterPortAdd(n.getRouterName(), n.getRouterExtPortName(), routerMAC, bridgeMTU, extRouterIPs, update)
+		err = client.LogicalRouterPortAdd(n.getRouterName(), n.getRouterExtPortName(), extMAC, bridgeMTU, extRouterIPs, update)
 		if err != nil {
 			return fmt.Errorf("Failed adding external router port: %w", err)
 		}
@@ -1568,7 +1581,7 @@ func (n *ovn) setup(update bool) error {
 		}
 
 		// Create external switch port and link to router port.
-		err = client.LogicalSwitchPortAdd(n.getExtSwitchName(), n.getExtSwitchRouterPortName(), nil, update)
+		err = client.LogicalSwitchPortAdd(extSwitch, n.getExtSwitchRouterPortName(), nil, update)
 		if err != nil {
 			return fmt.Errorf("Failed adding external switch router port: %w", err)
 		}
@@ -1583,18 +1596,20 @@ func (n *ovn) setup(update bool) error {
 		}
 
 		// Create external switch port and link to external provider network.
-		err = client.LogicalSwitchPortAdd(n.getExtSwitchName(), n.getExtSwitchProviderPortName(), nil, update)
-		if err != nil {
-			return fmt.Errorf("Failed adding external switch provider port: %w", err)
-		}
+		if uplinkNet.transit == nil {
+			err = client.LogicalSwitchPortAdd(n.getExtSwitchName(), n.getExtSwitchProviderPortName(), nil, update)
+			if err != nil {
+				return fmt.Errorf("Failed adding external switch provider port: %w", err)
+			}
 
-		if !update {
-			revert.Add(func() { _ = client.LogicalSwitchPortDelete(n.getExtSwitchProviderPortName()) })
-		}
+			if !update {
+				revert.Add(func() { _ = client.LogicalSwitchPortDelete(n.getExtSwitchProviderPortName()) })
+			}
 
-		err = client.LogicalSwitchPortLinkProviderNetwork(n.getExtSwitchProviderPortName(), uplinkNet.extSwitchProviderName)
-		if err != nil {
-			return fmt.Errorf("Failed linking external switch provider port to external provider network: %w", err)
+			err = client.LogicalSwitchPortLinkProviderNetwork(n.getExtSwitchProviderPortName(), uplinkNet.extSwitchProviderName)
+			if err != nil {
+				return fmt.Errorf("Failed linking external switch provider port to external provider network: %w", err)
+			}
 		}
 
 		// Remove any existing SNAT rules on update. As currently these are only defined from the network
@@ -1783,6 +1798,10 @@ func (n *ovn) setup(update bool) error {
 	err = n.logicalRouterPolicySetup(client)
 	if err != nil {
 		return fmt.Errorf("Failed applying router security policy: %w", err)
+	}
+
+	if !update && uplinkNet.transit != nil {
+		revert.Add(func() { _ = client.ProviderTenantPolicyApply(*uplinkNet.transit, n.providerTenant(), nil, nil, true) })
 	}
 
 	// Create internal router port.
@@ -2102,6 +2121,18 @@ func (n *ovn) Delete(clientType request.ClientType) error {
 			return fmt.Errorf("Failed getting OVN client: %w", err)
 		}
 
+		uplink, err := n.transitUplink()
+		if err != nil {
+			return err
+		}
+
+		if uplink != nil {
+			err = client.ProviderTenantPolicyApply(uplink.provider(), n.providerTenant(), nil, nil, true)
+			if err != nil {
+				return err
+			}
+		}
+
 		err = client.LogicalRouterDelete(n.getRouterName())
 		if err != nil {
 			return err
@@ -2264,7 +2295,12 @@ func (n *ovn) setupChassis(chassisEnabled bool, nodeEvacuated bool) error {
 	return n.deleteChassisGroupEntry()
 }
 
-// bgpOwner returns the base BGP owner identifier under which this OVN network's
+type ovnBGPOwner struct {
+	name    string
+	transit bool
+}
+
+// bgpOwner identifies a transit uplink or the base BGP owner under which this OVN network's
 // own prefixes, forwards and load balancers are registered. The network must
 // have an uplink network, as that is where its BGP peers are configured.
 //
@@ -2273,18 +2309,22 @@ func (n *ovn) setupChassis(chassisEnabled bool, nodeEvacuated bool) error {
 // network or one of that network's sub-owners. The OVN network's routes are
 // therefore nested under the owner of the uplink they are advertised to, so that
 // the uplink's peers receive them.
-func (n *ovn) bgpOwner() (string, error) {
+func (n *ovn) bgpOwner() (ovnBGPOwner, error) {
 	uplinkName := n.config["network"]
 	if uplinkName == "" {
-		return "", fmt.Errorf(`OVN network %q is missing "network" config option`, n.name)
+		return ovnBGPOwner{}, fmt.Errorf(`OVN network %q is missing "network" config option`, n.name)
 	}
 
 	uplinkNet, err := LoadByName(n.state, api.ProjectDefaultName, uplinkName)
 	if err != nil {
-		return "", fmt.Errorf("Failed loading uplink network %q: %w", uplinkName, err)
+		return ovnBGPOwner{}, fmt.Errorf("Failed loading uplink network %q: %w", uplinkName, err)
 	}
 
-	return bgp.OwnerNetworkOVN(uplinkNet.ID(), n.ID()), nil
+	if uplinkNet.Type() == "ovn-bgp" {
+		return ovnBGPOwner{transit: true}, nil
+	}
+
+	return ovnBGPOwner{name: bgp.OwnerNetworkOVN(uplinkNet.ID(), n.ID())}, nil
 }
 
 // Start starts adds the local OVS chassis ID to the OVN chass group and starts the local OVS uplink port.
@@ -2371,12 +2411,20 @@ func (n *ovn) Start() error {
 }
 
 // Stop deletes the local OVS uplink port (if unused) and deletes the local OVS chassis ID from the
-// OVN chassis group.
+// OVN chassis group. Transit uplinks own their chassis attachment and require no tenant cleanup here.
 func (n *ovn) Stop() error {
 	n.logger.Debug("Stop")
+	u, err := n.transitUplink()
+	if err != nil {
+		return err
+	}
+
+	if u != nil {
+		return nil
+	}
 
 	// Delete local OVS chassis ID from logical OVN HA chassis group.
-	err := n.deleteChassisGroupEntry()
+	err = n.deleteChassisGroupEntry()
 	if err != nil {
 		return err
 	}
@@ -2586,6 +2634,17 @@ func (n *ovn) Update(newNetwork api.NetworkPut, targetNode string, clientType re
 
 	// Stop network before new config applied if uplink network is changing.
 	if slices.Contains(changedKeys, "network") {
+		for _, name := range []string{n.config["network"], newNetwork.Config["network"]} {
+			u, err := LoadByName(n.state, api.ProjectDefaultName, name)
+			if err != nil {
+				return err
+			}
+
+			if u.Type() == "ovn-bgp" {
+				return errors.New("Changing to or from an OVN BGP uplink is not supported")
+			}
+		}
+
 		err = n.Stop()
 		if err != nil {
 			return err
@@ -2920,6 +2979,10 @@ func (n *ovn) InstanceDevicePortValidateExternalRoutes(deviceInstance instance.I
 	}
 
 	// Check port's external routes are suffciently small when using l2proxy ingress mode on uplink.
+	if uplink.Type == "ovn-bgp" && len(portExternalRoutes) > 0 {
+		return errors.New("NIC external routes cannot be published on an OVN BGP uplink")
+	}
+
 	if slices.Contains([]string{"l2proxy", ""}, uplink.Config["ovn.ingress_mode"]) {
 		for _, portExternalRoute := range portExternalRoutes {
 			rOnes, rBits := portExternalRoute.Mask.Size()
@@ -4213,6 +4276,9 @@ func (n *ovn) allocateUplinkAddress(listenIPAddress net.IP) (net.IP, error) {
 	if err != nil {
 		return nil, err
 	} else if isInternalAddr {
+		if uplink.Type == "ovn-bgp" {
+			return nil, errors.New("Internal listen addresses are not supported on an OVN BGP uplink")
+		}
 		// Listen address is an internal OVN IP and is safe to allocate at this point.
 		return listenIPAddress, nil
 	}
@@ -4247,6 +4313,19 @@ func (n *ovn) loadBalancerFlattenVIPs(listenAddress net.IP, portMaps []*loadBala
 	totalVIPs := 0
 	for _, portMap := range portMaps {
 		totalVIPs += len(portMap.listenPorts)
+	}
+
+	if totalVIPs == 0 {
+		uplink, err := n.transitUplink()
+		if err != nil {
+			return nil, err
+		}
+
+		if uplink != nil {
+			// Keep the configured listen address in OVN's LB route source when the
+			// last backend disappears. An empty backend set cannot forward traffic.
+			return []openvswitch.OVNLoadBalancerVIP{{ListenAddress: listenAddress}}, nil
+		}
 	}
 
 	var vips = make([]openvswitch.OVNLoadBalancerVIP, 0, totalVIPs)
@@ -4614,6 +4693,11 @@ func (n *ovn) LoadBalancerCreate(loadBalancer api.NetworkLoadBalancersPost, clie
 
 		err = n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 			// Create load balancer DB record.
+			err = n.checkTransitVIP(ctx, tx, loadBalancer.ListenAddress)
+			if err != nil {
+				return err
+			}
+
 			loadBalancerID, err = tx.CreateNetworkLoadBalancer(ctx, n.ID(), memberSpecific, &loadBalancer)
 
 			return err

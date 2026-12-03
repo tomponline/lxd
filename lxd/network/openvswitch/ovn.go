@@ -2422,10 +2422,6 @@ func (o *OVN) LoadBalancerApply(loadBalancerName OVNLoadBalancer, routers []OVNR
 			return errors.New("Missing VIP listen address")
 		}
 
-		if len(vip.Targets) == 0 {
-			return errors.New("Missing VIP target(s)")
-		}
-
 		// In case no protocol is set, default to TCP as OVN does.
 		if vip.Protocol == "" {
 			vip.Protocol = "tcp"
@@ -2466,7 +2462,9 @@ func (o *OVN) LoadBalancerApply(loadBalancerName OVNLoadBalancer, routers []OVNR
 		// Append all requested targets to the load balancer VIP.
 		args = append(args, "--may-exist", "lb-add", lbName)
 
-		vipStr := o.ipToString(vip.ListenAddress)
+		// OVN stores an IPv6 VIP without brackets unless it has a port. Use
+		// the stored form so reconciliation does not remove the VIP as obsolete.
+		vipStr := vip.ListenAddress.String()
 		joinedTargets := strings.Join(targetArgs, ",")
 
 		if vip.ListenPort > 0 {

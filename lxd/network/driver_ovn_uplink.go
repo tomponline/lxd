@@ -31,6 +31,9 @@ const ovnVolatileUplinkIPv6 = "volatile.network.ipv6.address"
 
 // ovnUplinkVars OVN object variables derived from uplink network.
 type ovnUplinkVars struct {
+	transit    *openvswitch.OVNProvider
+	dgpMAC     net.HardwareAddr
+	dgpAddress net.IP
 	// Router.
 	routerExtPortIPv4Net string
 	routerExtPortIPv6Net string
@@ -134,6 +137,8 @@ func (n *ovn) setupUplinkPort(routerMAC net.HardwareAddr) (*ovnUplinkVars, error
 	}
 
 	switch uplinkNet.Type() {
+	case "ovn-bgp":
+		return n.setupTransitPort(uplinkNet.(*ovnBGP))
 	case "bridge":
 		return n.setupUplinkPortBridge(uplinkNet, routerMAC)
 	case "physical":
@@ -464,6 +469,8 @@ func (n *ovn) startUplinkPort() error {
 		return n.startUplinkPortBridge(uplinkNet)
 	case "physical":
 		return n.startUplinkPortPhysical(uplinkNet)
+	case "ovn-bgp":
+		return nil
 	}
 
 	return fmt.Errorf("Failed starting uplink port, network type %q unsupported as OVN uplink", uplinkNet.Type())
@@ -820,6 +827,8 @@ func (n *ovn) deleteUplinkPort() error {
 			return n.deleteUplinkPortBridge(uplinkNet)
 		case "physical":
 			return n.deleteUplinkPortPhysical(uplinkNet)
+		case "ovn-bgp":
+			return nil
 		}
 
 		return fmt.Errorf("Failed deleting uplink port, network type %q unsupported as OVN uplink", uplinkNet.Type())

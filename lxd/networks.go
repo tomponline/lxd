@@ -2133,7 +2133,9 @@ func networkRestartOVN(s *state.State) error {
 		return fmt.Errorf("Failed loading projects: %w", err)
 	}
 
-	// Go over all the networks in every project.
+	// Reconcile this member's provider membership before any tenant can
+	// use it to rebuild steering rules, regardless of project or name order.
+	var tenants []network.Network
 	for _, projectName := range projectNames {
 		var networkNames []string
 
@@ -2153,8 +2155,12 @@ func networkRestartOVN(s *state.State) error {
 				return fmt.Errorf("Failed loading network %q in project %q: %w", networkName, projectName, err)
 			}
 
-			// Skip non-OVN networks.
-			if n.DBType() != db.NetworkTypeOVN && n.DBType() != db.NetworkTypeOVNBGP {
+			if n.DBType() == db.NetworkTypeOVN {
+				tenants = append(tenants, n)
+				continue
+			}
+
+			if n.DBType() != db.NetworkTypeOVNBGP {
 				continue
 			}
 
@@ -2163,6 +2169,13 @@ func networkRestartOVN(s *state.State) error {
 			if err != nil {
 				return fmt.Errorf("Failed restarting network %q in project %q: %w", networkName, projectName, err)
 			}
+		}
+	}
+
+	for _, n := range tenants {
+		err = n.Start()
+		if err != nil {
+			return fmt.Errorf("Failed restarting network %q in project %q: %w", n.Name(), n.Project(), err)
 		}
 	}
 

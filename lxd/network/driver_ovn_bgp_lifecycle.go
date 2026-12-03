@@ -2,6 +2,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -247,5 +248,52 @@ func (n *ovnBGP) Update(newNetwork api.NetworkPut, targetNode string, clientType
 			return fmt.Errorf("Cannot change %q on a created OVN BGP uplink", key)
 		}
 	}
-	return n.update(newNetwork, targetNode, clientType)
+
+	var check func(context.Context, *db.ClusterTx) error
+	for _, key := range []string{"ipv4.routes", "ipv6.routes", "ipv4.ovn.ranges", "ipv6.ovn.ranges"} {
+		if newNetwork.Config[key] != n.config[key] {
+			check = func(ctx context.Context, tx *db.ClusterTx) error {
+				rows, err := tx.GetOVNUplinkAddresses(ctx, n.Name())
+				if err != nil {
+					return err
+				}
+
+				return validateTransitPools(newNetwork.Config, rows)
+			}
+
+			break
+		}
+	}
+
+	// Reject changes that would strand tenants before touching a host or notifying other members.
+	// Recheck in the write transaction in case another tenant reserves an address in the meantime.
+	if check != nil && clientType != request.ClientTypeOperationNotifier {
+		err := n.state.DB.Cluster.Transaction(n.state.ShutdownCtx, check)
+		if err != nil {
+			return err
+		}
+	}
+
+	old := api.NetworkPut{Description: n.description, Config: n.config}
+	mtuChanged := old.Config["mtu"] != newNetwork.Config["mtu"]
+	// A compensation notification can carry the persisted value even though the live links differ.
+	if mtuChanged || clientType == request.ClientTypeOperationNotifier {
+		err := n.updateLearnMTU(newNetwork.Config["mtu"])
+		if err != nil {
+			return err
+		}
+	}
+
+	err := n.updateWithCheck(newNetwork, targetNode, clientType, check)
+	if err != nil {
+		n.description, n.config = old.Description, old.Config
+		if mtuChanged {
+			err = errors.Join(err, n.updateLearnMTU(old.Config["mtu"]))
+			if targetNode == "" && clientType != request.ClientTypeOperationNotifier {
+				err = errors.Join(err, n.notifyUpdate(old))
+			}
+		}
+	}
+
+	return err
 }

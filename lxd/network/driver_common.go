@@ -509,6 +509,34 @@ func (n *common) Restore() error {
 
 // update the internal config variables, and if not cluster notification, notifies all nodes and updates database.
 func (n *common) update(applyNetwork api.NetworkPut, targetNode string, clientType request.ClientType) error {
+	return n.updateWithCheck(applyNetwork, targetNode, clientType, nil)
+}
+
+// notifyUpdate sends only global config to peers, which merge it with their own member config.
+func (n *common) notifyUpdate(applyNetwork api.NetworkPut) error {
+	notifier, err := cluster.NewOperationNotifier(n.state, n.state.Endpoints.NetworkCert(), n.state.ServerCert(), cluster.NotifyAll)
+	if err != nil {
+		return err
+	}
+
+	sendNetwork := applyNetwork
+	sendNetwork.Config = maps.Clone(applyNetwork.Config)
+	for _, key := range db.NodeSpecificNetworkConfig(n.Type()) {
+		delete(sendNetwork.Config, key)
+	}
+
+	return notifier(func(member db.NodeInfo, client lxd.InstanceServer) error {
+		op, err := client.UseProject(n.project).UpdateNetwork(n.name, sendNetwork, "")
+		if err != nil {
+			return err
+		}
+
+		return op.Wait()
+	})
+}
+
+// updateWithCheck checks dependent resources in the same transaction as the config write.
+func (n *common) updateWithCheck(applyNetwork api.NetworkPut, targetNode string, clientType request.ClientType, check func(context.Context, *db.ClusterTx) error) error {
 	// Update internal config before database has been updated (so that if update is a notification we apply
 	// the config being supplied and not that in the database).
 	n.description = applyNetwork.Description
@@ -518,37 +546,20 @@ func (n *common) update(applyNetwork api.NetworkPut, targetNode string, clientTy
 	// update the database.
 	if clientType != request.ClientTypeOperationNotifier {
 		if targetNode == "" {
-			// Notify all other nodes to update the network if no target specified.
-			notifier, err := cluster.NewOperationNotifier(n.state, n.state.Endpoints.NetworkCert(), n.state.ServerCert(), cluster.NotifyAll)
-			if err != nil {
-				return err
-			}
-
-			sendNetwork := applyNetwork
-			sendNetwork.Config = make(map[string]string)
-			for k, v := range applyNetwork.Config {
-				// Don't forward node specific keys (these will be merged in on recipient node).
-				if slices.Contains(db.NodeSpecificNetworkConfig(n.Type()), k) {
-					continue
-				}
-
-				sendNetwork.Config[k] = v
-			}
-
-			err = notifier(func(member db.NodeInfo, client lxd.InstanceServer) error {
-				op, err := client.UseProject(n.project).UpdateNetwork(n.name, sendNetwork, "")
-				if err == nil {
-					err = op.Wait()
-				}
-
-				return err
-			})
+			err := n.notifyUpdate(applyNetwork)
 			if err != nil {
 				return err
 			}
 		}
 
 		err := n.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			if check != nil {
+				err := check(ctx, tx)
+				if err != nil {
+					return err
+				}
+			}
+
 			// Update the database.
 			return tx.UpdateNetwork(ctx, n.project, n.name, applyNetwork.Description, applyNetwork.Config)
 		})

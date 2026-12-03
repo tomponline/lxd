@@ -787,6 +787,11 @@ func (n *ovn) ForwardCreate(forward api.NetworkForwardsPost, clientType request.
 				}
 			}
 
+			err = n.checkTransitVIP(ctx, tx, forward.ListenAddress)
+			if err != nil {
+				return err
+			}
+
 			forwardID, err = tx.CreateNetworkForward(ctx, n.ID(), memberSpecific, &forward)
 			if err != nil {
 				return err

@@ -1510,7 +1510,7 @@ func AllowedUplinkNetworks(ctx context.Context, tx *db.ClusterTx, projectConfig 
 
 	// Add any compatible networks to the uplink network list.
 	for _, network := range networks {
-		if network.Type == "bridge" || network.Type == "physical" {
+		if network.Type == "bridge" || network.Type == "physical" || network.Type == "ovn-bgp" {
 			uplinkNetworkNames = append(uplinkNetworkNames, network.Name)
 		}
 	}

@@ -147,9 +147,9 @@ func (txn *providerTxn) localnet(sw string, physnet string, vlan string) {
 }
 
 // reroute binds link-local next hops to the intended logical router port.
-func (txn *providerTxn) reroute(router string, priority string, match string, hop net.IP, port string, token string, owner string) {
+func (txn *providerTxn) reroute(router string, priority string, match string, hop net.IP, port string, token string, owners ...string) {
 	txn.command("--id=@out"+token, "get", "Logical_Router_Port", port)
-	txn.command("--id=@rule"+token, "create", "Logical_Router_Policy", "priority="+priority, "match="+strconv.Quote(match), "action=reroute", "nexthops="+strconv.Quote(hop.String()), "output_port=@out"+token, owner)
+	txn.command(append([]string{"--id=@rule" + token, "create", "Logical_Router_Policy", "priority=" + priority, "match=" + strconv.Quote(match), "action=reroute", "nexthops=" + strconv.Quote(hop.String()), "output_port=@out" + token}, owners...)...)
 	txn.command("add", "Logical_Router", router, "policies", "@rule"+token)
 }
 

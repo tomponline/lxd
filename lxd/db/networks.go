@@ -238,6 +238,38 @@ func (c *ClusterTx) getCreatedNetworks(ctx context.Context, projectName string) 
 	return projectNetworks, nil
 }
 
+// OVNUplinkAddress identifies a consumer of a public address on an OVN uplink.
+type OVNUplinkAddress struct {
+	Project   string
+	NetworkID int64
+	Kind      string
+	Address   string
+}
+
+// GetOVNUplinkAddresses returns reservations, including those on pending tenant networks.
+func (c *ClusterTx) GetOVNUplinkAddresses(ctx context.Context, uplink string) ([]OVNUplinkAddress, error) {
+	const stmt = `WITH tenants AS (
+	 SELECT n.id, p.name AS project FROM networks n JOIN projects p ON p.id=n.project_id
+	 JOIN networks_config u ON u.network_id=n.id AND u.key='network' AND u.value=?
+	 WHERE n.type=?
+	) SELECT t.project, t.id, c.key, c.value FROM tenants t JOIN networks_config c ON c.network_id=t.id
+	 WHERE c.key IN ('volatile.network.ipv4.address','volatile.network.ipv6.address','ipv4.nat.address','ipv6.nat.address') AND c.value!=''
+	 UNION ALL SELECT t.project,t.id,'forward',f.listen_address FROM tenants t JOIN networks_forwards f ON f.network_id=t.id
+	 UNION ALL SELECT t.project,t.id,'load-balancer',l.listen_address FROM tenants t JOIN networks_load_balancers l ON l.network_id=t.id`
+	var rows []OVNUplinkAddress
+	err := query.Scan(ctx, c.tx, stmt, func(scan func(...any) error) error {
+		var row OVNUplinkAddress
+		err := scan(&row.Project, &row.NetworkID, &row.Kind, &row.Address)
+		if err != nil {
+			return err
+		}
+
+		rows = append(rows, row)
+		return nil
+	}, uplink, NetworkTypeOVN)
+	return rows, err
+}
+
 // GetNetworkID returns the ID of the network with the given name.
 func (c *ClusterTx) GetNetworkID(ctx context.Context, projectName string, name string) (int64, error) {
 	stmt := "SELECT id FROM networks WHERE project_id = (SELECT id FROM projects WHERE name = ?) AND name=?"
